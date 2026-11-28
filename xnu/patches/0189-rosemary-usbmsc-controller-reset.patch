@@ -1,0 +1,93 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -616,45 +616,62 @@
+  return 0;
+ }
+ 
++static int usbmsc_recover_attempts;
++#define USBMSC_RECOVER_MAX 4
++
+ static int usbmsc_recover(void) {
+- printf("usbmsc: recovering BOT state\n");
++ printf("usbmsc: recovering BOT state (attempt %d)\n", usbmsc_recover_attempts + 1);
+ 
+  /*
+-  * Reset the slot, not the port.
+-  *
+-  * 0187 reset the port and that made things worse in a very clear way:
++  * Give up instead of spinning.
+   *
+-  *   usbmsc: portsc=00000e03 ccs=1 ped=1 pls=0     before: healthy, U0
+-  *   usbmsc: post-reset portsc=000002a0 pls=5      after: Inactive
+-  *   usbmsc: port not enabled after reset, giving up recovery
++  * The previous version retried on every request with no limit and filled
++  * the log with 1212 identical attempts, each one costing a timeout: that is
++  * worse than failing quietly, because it starves everything else and turns
++  * one broken transfer into minutes of unusable disk.
++  */
++ if (usbmsc_recover_attempts >= USBMSC_RECOVER_MAX) {
++  printf("usbmsc: %d recovery attempts failed, giving up\n", usbmsc_recover_attempts);
++  sc.failed = true;
++  return EIO;
++ }
++ usbmsc_recover_attempts++;
++
++ /*
++  * Full controller reset, not slot or port surgery.
+   *
+-  * The port was fine all along -- connected, enabled, running -- and driving
+-  * PR on it simply dropped the device, after which the 162 recovery attempts
+-  * that followed had nothing to talk to. A busy port must not be reset.
++  * 0188 disabled the slot and re-attached, and the very first command of the
++  * new attach came back as completion type=33 dci=0 cc=4 -- a Transaction
++  * Error on the COMMAND ring. Once the command ring itself fails, nothing
++  * above it can work: Enable Slot, Set Address, Reset Endpoint, Disable Slot
++  * all go through it. 0187's port reset got the ring working but dropped a
++  * healthy port (pls 0 -> 5); the slot path left the port alone but never
++  * fixed the ring.
+   *
+-  * What actually needs rebuilding is the slot: after a transaction error the
+-  * device's endpoint is halted and its slot context is unusable. Disable
+-  * Slot (TRB 10) frees the old one, then the same usbmsc_attach() that ran
+-  * at boot establishes a fresh slot, address and endpoints on the port that
+-  * was always there.
++  * What Linux usb-storage does here is reset the host controller: stop it,
++  * HCRST, program the rings again from scratch. start_controller() already
++  * does exactly that sequence -- it is the code that brought the controller
++  * up at boot -- and it ends with a fresh port scan.
+   */
+- if (sc.slot) {
+-  (void)command(10,0,sc.slot<<24,NULL);        /* Disable Slot */
+-  udelay(20000);
+- }
++ wr(sc.op, 0, 0);                                  /* USBCMD.RS = 0 */
++ (void)bits(sc.op, 4, 1u, 1u, 200000);             /* HCHalted */
++
++ sc.in = 0; sc.out = 0; sc.mpsi = 0; sc.mpso = 0; sc.iface = 0; sc.slot = 0;
++ sc.failed = false;
++ sc.ei = 0; sc.ec = 1; sc.tag = 0;
+ 
+- /* attach() fills these in while parsing the configuration, and it refuses
+-  * a device that already has them set. */
+- sc.in=0;sc.out=0;sc.mpsi=0;sc.mpso=0;sc.iface=0;sc.slot=0;
+-
+- /* Let attach() talk: it issues commands that would otherwise be refused
+-  * because this flag is what bot() checks. */
+- sc.failed=false;
++ if (start_controller()) {
++  printf("usbmsc: controller restart failed\n");
++  sc.failed = true;
++  return EIO;
++ }
+  if (usbmsc_attach()) {
+-  printf("usbmsc: re-attach failed, device unusable\n");
+-  sc.failed=true;
++  printf("usbmsc: re-attach failed after controller reset\n");
++  sc.failed = true;
+   return EIO;
+  }
++
++ usbmsc_recover_attempts = 0;
+  printf("usbmsc: BOT state recovered\n");
+  return 0;
+ }
