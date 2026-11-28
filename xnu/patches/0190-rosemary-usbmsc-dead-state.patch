@@ -1,0 +1,84 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -87,6 +87,19 @@
+  dev_t dev;
+  bool ready, failed;
+ } sc;
++
++/*
++ * Set when recovery has been tried the maximum number of times. Requests then
++ * fail immediately instead of each one paying four more timeouts: with the
++ * device gone that produced 875 identical recovery cycles and 380 KB of log,
++ * and every strategy() call blocked for seconds.
++ */
++static bool usbmsc_dead;
++/* Set while start_controller() runs from recovery: keep VBUS up, the port is
++ * already powered and a power cycle only adds another 400 ms (and, on this
++ * board, leaves the port Inactive for longer than the scan waits). */
++static bool usbmsc_skip_power;
++
+ static LCK_GRP_DECLARE(usbmsc_group, "rosemary_usbmsc");
+ static LCK_MTX_DECLARE(usbmsc_lock, &usbmsc_group);
+ int rosemary_usbmsc_rootdev(dev_t *dev);
+@@ -353,9 +366,13 @@
+  return err;
+ }
+ static int start_controller(void) {
+- printf("usbmsc: power start\n");
+- int err=power_up();if(err)return err;
+- printf("usbmsc: power done\n");
++ if (!usbmsc_skip_power) {
++  printf("usbmsc: power start\n");
++  int perr=power_up();if(perr)return perr;
++  printf("usbmsc: power done\n");
++ } else {
++  printf("usbmsc: power kept up (recovery)\n");
++ }
+  /*
+   * DWC3 comes up in whatever role the bootloader left it. Android runs this
+   * port as a *device*, and in that role PORTSC does not report CCS at all,
+@@ -618,7 +635,6 @@
+ 
+ static int usbmsc_recover_attempts;
+ #define USBMSC_RECOVER_MAX 4
+-
+ static int usbmsc_recover(void) {
+  printf("usbmsc: recovering BOT state (attempt %d)\n", usbmsc_recover_attempts + 1);
+ 
+@@ -631,7 +647,11 @@
+   * one broken transfer into minutes of unusable disk.
+   */
+  if (usbmsc_recover_attempts >= USBMSC_RECOVER_MAX) {
+-  printf("usbmsc: %d recovery attempts failed, giving up\n", usbmsc_recover_attempts);
++  if (!usbmsc_dead) {
++   printf("usbmsc: %d recovery attempts failed, device disabled until reboot\n",
++       usbmsc_recover_attempts);
++  }
++  usbmsc_dead = true;
+   sc.failed = true;
+   return EIO;
+  }
+@@ -660,8 +680,11 @@
+  sc.failed = false;
+  sc.ei = 0; sc.ec = 1; sc.tag = 0;
+ 
+- if (start_controller()) {
+-  printf("usbmsc: controller restart failed\n");
++ usbmsc_skip_power = true;
++ int restart = start_controller();
++ usbmsc_skip_power = false;
++ if (restart) {
++  printf("usbmsc: controller restart failed (%d)\n", restart);
+   sc.failed = true;
+   return EIO;
+  }
+@@ -911,7 +934,8 @@
+  /* A previous transfer failed: try the reset sequence once here rather than
+   * refusing every later request, which is what turned one hiccup into a dead
+   * root device and a launchd "too many corpses" storm. */
+- if(sc.failed){(void)usbmsc_recover();}
++ if(usbmsc_dead){err=ENXIO;goto out;}
++ if(sc.failed){if(usbmsc_recover()){err=ENXIO;goto out;}}
+  /* buf_blkno follows the logical block size negotiated by HFS. */
+  uint64_t factor=sc.blocksize/512;
+  if(block<0||(bytes&511)||((uint64_t)block>(sc.sectors-sc.base_lba)/factor)){err=EINVAL;goto out;}
