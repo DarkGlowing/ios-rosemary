@@ -1,0 +1,117 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -385,7 +385,17 @@
+    continue;
+   }
+   for(unsigned i=0;i<4;i++)result[i]=v[i];
+-  if((v[2]>>24)!=1){printf("usbmsc: completion type=%u dci=%u cc=%u\n",type,dci,v[2]>>24);return EIO;}
++  if((v[2]>>24)!=1) {
++   /*
++    * The whole event, not just the completion code. dword 3 carries the slot
++    * and endpoint the controller attributed the event to and dwords 0-1 the
++    * TRB it was for, so a mismatch between what we asked and what it answered
++    * is visible instead of inferred.
++    */
++   printf("usbmsc: completion type=%u dci=%u cc=%u slot=%u ep=%u ev=%08x %08x %08x %08x\n",
++       type,dci,v[2]>>24,(v[3]>>24)&255u,(v[3]>>16)&31u,v[0],v[1],v[2],v[3]);
++   return EIO;
++  }
+   return 0;
+  }
+  printf("usbmsc: timeout type=%u dci=%u trb=%llx\n",type,dci,(unsigned long long)ptr);
+@@ -750,37 +760,39 @@
+  * halt the controller's dequeue and our producer index disagree, and both
+  * rings have to start clean for the next command to be accepted.
+  */
+-static int usbmsc_ep_recover(void) {
+- int err=0,e2;
+-
+- init_ring(&sc.ep0,EP0);
+- (void)usbmsc_reset_endpoint(1);
+- if((e2=usbmsc_set_dequeue(1,EP0)))err=e2;
+-
+- if(sc.in) {
+-  init_ring(&sc.bin,BIN);
+-  (void)usbmsc_reset_endpoint(sc.in);
+-  if((e2=usbmsc_set_dequeue(sc.in,BIN)))err=e2;
+- }
+- if(sc.out) {
+-  init_ring(&sc.bout,BOUT);
+-  (void)usbmsc_reset_endpoint(sc.out);
+-  if((e2=usbmsc_set_dequeue(sc.out,BOUT)))err=e2;
+- }
++/*
++ * Bring the device up again inside a slot the controller will accept, without
++ * touching the port.
++ *
++ * Three recovery strategies have now been measured against this hardware:
++ *
++ *   0187/0193 reset the PORT: after PR the DWC3 never re-detected the stick
++ *   (k78, k79: portsc=000002a0 for pass after pass, and 000002b0 after a VBUS
++ *   cycle). The port is the one thing that must not be disturbed.
++ *
++ *   0195 reset the ENDPOINTS: Reset Endpoint and Set TR Dequeue started being
++ *   accepted by the controller (cc=19 instead of cc=5, so the TRB layout is
++ *   finally right) but the answer is Context State Error for both -- the
++ *   controller does not consider the endpoint to be in the state those
++ *   commands require. Worse, the sequence left EP0 halted, so the control
++ *   transfers that follow timed out (k79: ep0 1 -> 2, ep3 1 -> 3).
++ *
++ * What is left, and what a device that did a bus reset actually needs, is to
++ * be addressed again. A USB reset puts the device back in Default state and
++ * invalidates the slot, which is exactly the state in which Reset Endpoint and
++ * Set TR Dequeue answer Context State Error while PORTSC still reads CCS=1
++ * PED=1 U0 -- the combination k79 logged. Disabling the slot and running the
++ * boot attach sequence again asks the controller for a fresh slot, addresses
++ * the device on EP0 and reconfigures the endpoints, and it never writes to
++ * PORTSC.
++ */
++static int usbmsc_reattach(void) {
++ (void)command(10,0,sc.slot<<24,NULL);          /* Disable Slot, best effort */
+  udelay(5000);
+-
+- /*
+-  * An xHCI halt is not a device-side stall, but a transaction error can leave
+-  * both: clear ENDPOINT_HALT on the pipes, then ask the bridge to drop
+-  * whatever it still had queued with the BOT class reset. Best effort -- the
+-  * READ CAPACITY below is what decides whether any of this worked.
+-  */
+- (void)control(0x02,1,0,sc.in,0);
+- (void)control(0x02,1,0,sc.out,0);
+- udelay(20000);
+- e2=control(0x21,0xff,0,sc.iface,0);
+- if(e2)printf("usbmsc: BOT class reset err=%d (continuing)\n",e2);
+-
++ sc.in=0;sc.out=0;sc.mpsi=0;sc.mpso=0;sc.iface=0;
++ sc.slot=0;
++ int err=usbmsc_attach();
++ if(!err)err=usbmsc_test();
+  return err;
+ }
+ 
+@@ -807,11 +819,11 @@
+  sc.failed=false;                 /* bot() and control() refuse while set */
+  sc.tag=0;                        /* BOT tags restart from a known point */
+ 
+- /* Stage 1: endpoints only. Cheap, and it cannot lose the device. */
+- int err=usbmsc_ep_recover();
+- if(!err)err=usbmsc_test();
+- usbmsc_diag_dump(err?"endpoint recovery failed":"endpoint recovery ok");
+- printf("usbmsc: endpoint recovery -> %d\n",err);
++ /* Stage 1: a new slot on the same port. Cheap, and it cannot lose the
++  * device, which the port reset demonstrably does. */
++ int err=usbmsc_reattach();
++ usbmsc_diag_dump(err?"reattach failed":"reattach ok");
++ printf("usbmsc: reattach -> %d\n",err);
+ 
+  /*
+   * Stage 2: rebuild the controller and the device from scratch, the sequence
+@@ -819,7 +831,7 @@
+   * be repaired, which by then means the slot itself is gone.
+   */
+  if(err) {
+-  printf("usbmsc: endpoints unrecoverable, restarting the controller\n");
++  printf("usbmsc: reattach could not rebuild the device, restarting the controller\n");
+   usbmsc_skip_power=false;         /* let start_controller() cycle VBUS */
+   int r=start_controller();
+   if(r) {
