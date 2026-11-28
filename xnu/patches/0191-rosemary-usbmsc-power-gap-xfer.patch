@@ -1,0 +1,96 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -24,6 +24,14 @@
+ #define NT 32u
+ #define POOL_SIZE 0x100000u
+ #define POOL_ALIGN 0x10000u
++/*
++ * Largest single Bulk-Only transfer. The buffer could take 64 KiB (DATA_SIZE),
++ * but this bridge answers requests of that size with Transaction Error
++ * (cc=4) often enough that the disk was lost within seconds of userspace
++ * starting; 16 KiB transfers have not shown the same failure. Smaller TRBs
++ * also mean a lost one costs a quarter of the work to redo.
++ */
++#define BOT_XFER 0x4000u
+ #define CMD 0x0000u
+ #define EVT 0x1000u
+ #define ERST 0x2000u
+@@ -269,14 +277,20 @@
+ }
+ 
+ 
+-static int power_up(void) {
+- printf("usbmsc: vbus start\n");
++static int power_up_gap(uint32_t gap_us) {
++ printf("usbmsc: vbus start (gap %u us)\n", gap_us);
+  uint8_t c11=0,c1d=0,check=0;
+  bb_pins_init();
+  if(bb_rd8(0x34,0x11,&c11)||bb_rd8(0x34,0x1d,&c1d))return EIO;
+  if(bb_wr8(0x34,0x1d,c1d|0x80)||bb_wr8(0x34,0x15,0x5c)||
+     bb_wr8(0x34,0x11,c11&~1u))return EIO;
+- udelay(150000);
++ /*
++  * Length of the VBUS-off gap. 150 ms is what the boot path needed, but a
++  * device that has just been through a stalled transfer does not come back
++  * from that: recovery passes a much longer gap so the stick sees a real
++  * detach and re-attach.
++  */
++ udelay(gap_us);
+  if(bb_wr8(0x34,0x11,c11|1u))return EIO;
+  udelay(250000);
+  if(bb_rd8(0x34,0x11,&check)||!(check&1))return EIO;
+@@ -313,6 +327,10 @@
+    rd(sc.ippc,0),rd(sc.ippc,4),rd(sc.ippc,0x10),rd(sc.ippc,0x50));
+  return 0;
+ }
++
++static int power_up(void) {
++ return power_up_gap(150000);
++}
+ static void init_ring(struct usb_ring *r,uint32_t off) {
+  r->off=off;r->index=0;r->cycle=1;bzero(mem(off),NT*16);
+  /* All entries initially unowned (cycle=0). Link published at wrap. */
+@@ -680,7 +698,24 @@
+  sc.failed = false;
+  sc.ei = 0; sc.ec = 1; sc.tag = 0;
+ 
+- usbmsc_skip_power = true;
++ /*
++  * k75 confirmed what HCRST does to the port: without a VBUS cycle the port
++  * comes back as 000002a0 (CCS=0, pls=Inactive) and the scan answers ENODEV
++  * (19) -- four attempts, all the same.
++  *
++  * k74 showed the opposite failure: a 150 ms VBUS gap, the one the boot path
++  * uses, is not enough to make a device that just stalled re-enumerate.
++  *
++  * So cycle VBUS with a much longer gap and let start_controller() do its
++  * HCRST afterwards, which is the order that works at boot.
++  */
++ usbmsc_skip_power = true;          /* start_controller() must not re-do it */
++ if (power_up_gap(900000)) {
++  printf("usbmsc: recovery power cycle failed\n");
++  usbmsc_skip_power = false;
++  sc.failed = true;
++  return EIO;
++ }
+  int restart = start_controller();
+  usbmsc_skip_power = false;
+  if (restart) {
+@@ -961,7 +996,7 @@
+  bool const writep=(buf_flags(bp)&B_READ)==0;
+  if(writep&&!usbmsc_rw){err=EROFS;goto out;}
+  while(bytes) {
+-  uint32_t n=bytes>DATA_SIZE?DATA_SIZE:(uint32_t)bytes;
++  uint32_t n=bytes>BOT_XFER?BOT_XFER:(uint32_t)bytes;
+   if(writep) {
+    bcopy(data,mem(DATA),n);
+    err=write_blocks(lba,n/512);
+@@ -1002,7 +1037,7 @@
+  case DKIOCISWRITABLE:*v=usbmsc_rw?1:0;break;
+  case DKIOCSYNCHRONIZE:case DKIOCSYNCHRONIZECACHE:
+   if(usbmsc_rw)err=sync_cache();break;
+- case DKIOCGETMAXBLOCKCOUNTREAD:*q=DATA_SIZE/sc.blocksize;break;
++ case DKIOCGETMAXBLOCKCOUNTREAD:*q=BOT_XFER/sc.blocksize;break;
+  case DKIOCGETMAXBLOCKCOUNTWRITE:*q=usbmsc_rw?DATA_SIZE/sc.blocksize:0;break;
+  case DKIOCGETMAXSEGMENTCOUNTREAD:case DKIOCGETMAXSEGMENTCOUNTWRITE:*q=1;break;
+  default:
