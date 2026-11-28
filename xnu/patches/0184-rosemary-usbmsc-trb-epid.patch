@@ -1,0 +1,44 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -548,9 +548,26 @@
+  * timing out. Parameter is the ring address with the DCS bit set; the status
+  * word carries the endpoint ID.
+  */
+-static void usbmsc_set_dequeue(uint32_t dci,uint32_t ring_off) {
++static int usbmsc_set_dequeue(uint32_t dci,uint32_t ring_off) {
+  uint64_t p=phys(ring_off)|1u;
+- command(16,p,dci<<16,NULL);
++ uint32_t e[4];
++ /*
++  * TRB layout matters here. For Set TR Dequeue Pointer (type 16) the
++  * Endpoint ID goes in the STATUS dword, bits 20:16 -- NOT in the control
++  * dword where command() puts its "extra" argument. Passing dci<<16 through
++  * command() therefore left Endpoint ID = 0 and set flag bits instead, and
++  * the controller answered TRB Error (completion code 5) every time, which
++  * is the "completion type=33 dci=0 cc=5" triple in the log.
++  *
++  * Build the TRB directly: push(ring, param, status, control).
++  */
++ uint64_t trb=push(&sc.cmd,p,dci<<16,(16u<<10));
++ wr(sc.db,0,0);
++ if(event(33,trb,0,e)) {
++  printf("usbmsc: set dequeue dci=%u cc=%u\n",dci,e[2]>>24);
++  return EIO;
++ }
++ return 0;
+ }
+ 
+ static int usbmsc_recover(void) {
+@@ -609,9 +626,9 @@
+  /* 3. point every endpoint back at the start of its rebuilt ring. This has
+   * to come after RUN: xHCI only accepts Set TR Dequeue Pointer while the
+   * controller is running. */
+- usbmsc_set_dequeue(1,EP0);
+- if(sc.in){usbmsc_set_dequeue(sc.in,BIN);}
+- if(sc.out){usbmsc_set_dequeue(sc.out,BOUT);}
++ (void)usbmsc_set_dequeue(1,EP0);
++ if(sc.in){(void)usbmsc_set_dequeue(sc.in,BIN);}
++ if(sc.out){(void)usbmsc_set_dequeue(sc.out,BOUT);}
+  sc.ei=0;sc.ec=1;
+  wr64(sc.rt,0x18,phys(EVT));            /* ERDP: restart the event segment */
+ 
