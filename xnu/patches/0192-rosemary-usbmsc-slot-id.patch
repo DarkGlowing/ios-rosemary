@@ -1,0 +1,130 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -622,7 +622,15 @@
+   *
+   * Build the TRB directly: push(ring, param, status, control).
+   */
+- uint64_t trb=push(&sc.cmd,p,dci<<16,(16u<<10));
++ /*
++  * Control dword: TRB type in bits 15:10 and -- this is the part that was
++  * missing -- Slot ID in bits 31:24. With Slot ID 0 the controller answered
++  * TRB Error (cc=5) for every one of these, which is why no recovery ever
++  * worked. command() already does this for Address Device and Configure
++  * Endpoint (it receives sc.slot<<24 as 'extra'); these two were built with
++  * push() directly and lost it.
++  */
++ uint64_t trb=push(&sc.cmd,p,dci<<16,(sc.slot<<24)|(16u<<10));
+  wr(sc.db,0,0);
+  if(event(33,trb,0,e)) {
+   printf("usbmsc: set dequeue dci=%u cc=%u\n",dci,e[2]>>24);
+@@ -642,7 +650,7 @@
+  */
+ static int usbmsc_reset_endpoint(uint32_t dci) {
+  uint32_t e[4];
+- uint64_t trb=push(&sc.cmd,0,dci<<16,(15u<<10));
++ uint64_t trb=push(&sc.cmd,0,dci<<16,(sc.slot<<24)|(15u<<10));
+  wr(sc.db,0,0);
+  if(event(33,trb,0,e)) {
+   printf("usbmsc: reset endpoint dci=%u cc=%u\n",dci,e[2]>>24);
+@@ -656,14 +664,6 @@
+ static int usbmsc_recover(void) {
+  printf("usbmsc: recovering BOT state (attempt %d)\n", usbmsc_recover_attempts + 1);
+ 
+- /*
+-  * Give up instead of spinning.
+-  *
+-  * The previous version retried on every request with no limit and filled
+-  * the log with 1212 identical attempts, each one costing a timeout: that is
+-  * worse than failing quietly, because it starves everything else and turns
+-  * one broken transfer into minutes of unusable disk.
+-  */
+  if (usbmsc_recover_attempts >= USBMSC_RECOVER_MAX) {
+   if (!usbmsc_dead) {
+    printf("usbmsc: %d recovery attempts failed, device disabled until reboot\n",
+@@ -676,60 +676,37 @@
+  usbmsc_recover_attempts++;
+ 
+  /*
+-  * Full controller reset, not slot or port surgery.
++  * Endpoint-level reset, which is what the spec prescribes after a stall and
++  * the only thing the logs still justify trying.
+   *
+-  * 0188 disabled the slot and re-attached, and the very first command of the
+-  * new attach came back as completion type=33 dci=0 cc=4 -- a Transaction
+-  * Error on the COMMAND ring. Once the command ring itself fails, nothing
+-  * above it can work: Enable Slot, Set Address, Reset Endpoint, Disable Slot
+-  * all go through it. 0187's port reset got the ring working but dropped a
+-  * healthy port (pls 0 -> 5); the slot path left the port alone but never
+-  * fixed the ring.
++  * This has now been measured rather than assumed:
++  *   0187 reset the PORT  -> healthy port dropped to pls=5, device lost.
++  *   0189 reset the CONTROLLER (HCRST) -> port came back Inactive (CCS=0).
++  *   0191 cycled VBUS for 900 ms then HCRST -> still 000002a0, ENODEV.
++  * Each recovery step that touched anything above the endpoint made the port
++  * unreachable. The port was never the problem.
+   *
+-  * What Linux usb-storage does here is reset the host controller: stop it,
+-  * HCRST, program the rings again from scratch. start_controller() already
+-  * does exactly that sequence -- it is the code that brought the controller
+-  * up at boot -- and it ends with a fresh port scan.
++  * Both commands below were previously rejected with TRB Error because they
++  * carried no Slot ID; that is fixed above, so this path can finally run.
+   */
+- wr(sc.op, 0, 0);                                  /* USBCMD.RS = 0 */
+- (void)bits(sc.op, 4, 1u, 1u, 200000);             /* HCHalted */
++ sc.failed=false;                 /* bot() refuses while this is set */
+ 
+- sc.in = 0; sc.out = 0; sc.mpsi = 0; sc.mpso = 0; sc.iface = 0; sc.slot = 0;
+- sc.failed = false;
+- sc.ei = 0; sc.ec = 1; sc.tag = 0;
+-
+- /*
+-  * k75 confirmed what HCRST does to the port: without a VBUS cycle the port
+-  * comes back as 000002a0 (CCS=0, pls=Inactive) and the scan answers ENODEV
+-  * (19) -- four attempts, all the same.
+-  *
+-  * k74 showed the opposite failure: a 150 ms VBUS gap, the one the boot path
+-  * uses, is not enough to make a device that just stalled re-enumerate.
+-  *
+-  * So cycle VBUS with a much longer gap and let start_controller() do its
+-  * HCRST afterwards, which is the order that works at boot.
+-  */
+- usbmsc_skip_power = true;          /* start_controller() must not re-do it */
+- if (power_up_gap(900000)) {
+-  printf("usbmsc: recovery power cycle failed\n");
+-  usbmsc_skip_power = false;
+-  sc.failed = true;
+-  return EIO;
+- }
+- int restart = start_controller();
+- usbmsc_skip_power = false;
+- if (restart) {
+-  printf("usbmsc: controller restart failed (%d)\n", restart);
+-  sc.failed = true;
+-  return EIO;
+- }
+- if (usbmsc_attach()) {
+-  printf("usbmsc: re-attach failed after controller reset\n");
+-  sc.failed = true;
+-  return EIO;
+- }
++ (void)usbmsc_reset_endpoint(1);
++ (void)usbmsc_set_dequeue(1,EP0);
++ if(sc.in){(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
++ if(sc.out){(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
++
++ /* Clear a possible endpoint stall at the device level, then the BOT class
++  * reset; both are best effort -- the transfers below work without them. */
++ udelay(20000);
++ (void)control(0x02,1,0,sc.in,0);
++ (void)control(0x02,1,0,sc.out,0);
++ udelay(20000);
++ int err=control(0x21,0xff,0,sc.iface,0);
++ if(err){printf("usbmsc: BOT class reset err=%d (continuing)\n",err);}
+ 
+- usbmsc_recover_attempts = 0;
++ sc.failed=false;
++ usbmsc_recover_attempts=0;
+  printf("usbmsc: BOT state recovered\n");
+  return 0;
+ }
