@@ -1,0 +1,100 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -464,10 +464,18 @@
+  if(length)sync_dma(DATA,length);
+  return err;
+ }
+-static int enumerate(void) {
+- printf("usbmsc: enumerate start\n");
+- int err=start_controller();if(err)return err;
+- printf("usbmsc: controller ready\n");
++/*
++ * Everything that has to happen for the controller to have a usable device:
++ * enable a slot, address it, read its descriptors, set the configuration and
++ * program the BOT endpoints. Used by the initial attach and by recovery --
++ * after a transaction error the device issues (or is given) a bus reset, its
++ * address is gone and the slot context becomes invalid, which is why every
++ * command for the old slot answers TRB Error (cc=5). Resetting endpoints
++ * cannot fix that; the device has to be brought up again.
++ */
++static int usbmsc_attach(void) {
++ int err;
++ printf("usbmsc: attach device\n");
+  if((err=command(9,0,0,&sc.slot)))return err;
+  if(!sc.slot||sc.slot>sc.maxslots)return EIO;
+  ((uint64_t *)mem(DCBAA))[sc.slot]=phys(OUTPUT);clean(DCBAA,4096);
+@@ -514,6 +522,13 @@
+  rosemary_usbmsc_stage=RS_STAGE_DEVICE;
+  return 0;
+ }
++
++static int enumerate(void) {
++ printf("usbmsc: enumerate start\n");
++ int err=start_controller();if(err)return err;
++ printf("usbmsc: controller ready\n");
++ return usbmsc_attach();
++}
+ static int bulk(bool in,uint32_t off,uint32_t size,uint32_t *actual) {
+  if(!size||size>DATA_SIZE||off>POOL_SIZE-size)return EINVAL;
+  struct usb_ring *r=in?&sc.bin:&sc.bout;
+@@ -662,28 +677,38 @@
+   printf("usbmsc: recovery: controller did not start\n");
+  }
+ 
+- /* 3. point every endpoint back at the start of its rebuilt ring. This has
+-  * to come after RUN: xHCI only accepts Set TR Dequeue Pointer while the
+-  * controller is running. */
+- /* Halted endpoints first, then re-point them: the reverse order is
+-  * rejected by the controller. */
+- (void)usbmsc_reset_endpoint(1);
+- (void)usbmsc_set_dequeue(1,EP0);
+- if(sc.in){(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
+- if(sc.out){(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
+- sc.ei=0;sc.ec=1;
+- wr64(sc.rt,0x18,phys(EVT));            /* ERDP: restart the event segment */
+-
+- /* 4. clear halt on both bulk pipes, then the class reset */
+- udelay(20000);
+- (void)control(0x02,1,0,sc.in,0);
+- (void)control(0x02,1,0,sc.out,0);
+- udelay(20000);
+- int err=control(0x21,0xff,0,sc.iface,0);
+- if(err){printf("usbmsc: BOT class reset err=%d (continuing)\n",err);}
+-
+- /* Whatever happened above, allow traffic again. */
+- sc.failed=false;
++ /*
++  * 3. Reset the port and bring the device up again.
++  *
++  * Endpoint-level recovery (Reset Endpoint + Set TR Dequeue Pointer) was
++  * tried first and every one of those commands came back TRB Error, even
++  * Reset Endpoint on EP0, while the port itself read ccs=1 ped=1 pls=0.
++  * A valid port with an unusable slot means the device's address is gone --
++  * a transaction error is followed by a bus reset -- so the slot has to be
++  * re-established, not repaired.
++  */
++ uint32_t o=0x400+(sc.port?sc.port-1:0)*16;
++ uint32_t ps=rd(sc.op,o);
++ wr(sc.op,o,(ps&((15u<<5)|(1u<<9)))|(1u<<9)|(1u<<4));   /* PP + PR */
++ for(uint32_t t=0;t<40;t++) {
++  ps=rd(sc.op,o);if(ps&(1u<<21))break;udelay(10000);        /* PRC */
++ }
++ wr(sc.op,o,(ps&((15u<<5)|(1u<<9)))|(1u<<9)|(1u<<21)|(1u<<17));
++ udelay(50000);
++ ps=rd(sc.op,o);
++ printf("usbmsc: post-reset portsc=%08x pls=%u speed=%u\n",ps,(ps>>5)&15u,(ps>>10)&15u);
++ if(!(ps&1u)||!((ps>>1)&1u)) {
++  /* Port did not come back: nothing to do at the slot level. */
++  printf("usbmsc: port not enabled after reset, giving up recovery\n");
++  sc.failed=true;
++  return EIO;
++ }
++ sc.failed=false;                 /* allow usbmsc_attach() to talk again */
++ if(usbmsc_attach()) {
++  printf("usbmsc: re-attach failed, device unusable\n");
++  sc.failed=true;
++  return EIO;
++ }
+  printf("usbmsc: BOT state recovered\n");
+  return 0;
+ }
