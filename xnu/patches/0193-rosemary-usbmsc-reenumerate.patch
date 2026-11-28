@@ -1,0 +1,242 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -108,6 +108,10 @@
+  * board, leaves the port Inactive for longer than the scan waits). */
+ static bool usbmsc_skip_power;
+ 
++/* PORTSC of the port the device enumerated on, so that every diagnostic and
++ * every port operation agrees on which port it is talking about. */
++static uint32_t port_reg(void) { return 0x400+(sc.port?sc.port-1:0)*16; }
++
+ static LCK_GRP_DECLARE(usbmsc_group, "rosemary_usbmsc");
+ static LCK_MTX_DECLARE(usbmsc_lock, &usbmsc_group);
+ int rosemary_usbmsc_rootdev(dev_t *dev);
+@@ -363,6 +367,16 @@
+   wr64(sc.rt,0x18,phys(EVT+sc.ei*16)|8u);
+   uint32_t et=(v[3]>>10)&63;
+   if(et==37){printf("usbmsc: host event cc=%u\n",v[2]>>24);return EIO;}
++  /*
++   * Port status change, event type 34.
++   *
++   * This loop used to drop it on the floor with every other unrelated event,
++   * which hides the one event that explains a broken transport: the device
++   * leaving the bus, a port reset completing, or the port dropping out of U0.
++   * Print it together with the current PORTSC, so the log answers "was the
++   * stick still there" instead of leaving it to be guessed.
++   */
++  if(et==34){printf("usbmsc: port change portsc=%08x\n",rd(sc.op,port_reg()));continue;}
+   if(et!=type)continue;
+   uint64_t ep=((uint64_t)v[1]<<32)|v[0];
+   if(type==32 && (((v[3]>>24)&255)!=sc.slot || ((v[3]>>16)&31)!=dci))continue;
+@@ -661,9 +675,83 @@
+ 
+ static int usbmsc_recover_attempts;
+ #define USBMSC_RECOVER_MAX 4
++static int usbmsc_in_recovering;
++static int scsi(const uint8_t *cdb,uint32_t cdblen,uint32_t length,bool in);
++
++/*
++ * What the controller and the device think of each other, on one line.
++ *
++ * k77 answered "cc=5" to every command after the first transaction error, and
++ * cc=5 is what a malformed TRB gets and what a torn-down slot gets alike. With
++ * nothing else in the log the two cannot be told apart, which is how six
++ * patches in a row went after the wrong one. The layout below is the device
++ * context the controller writes back, so a slot state of 1 (Default) or an
++ * endpoint state of 0 (Disabled) is hardware's own answer, not a theory.
++ */
++static void usbmsc_diag_dump(const char *why) {
++ sync_dma(OUTPUT,1024);
++ uint32_t ps=rd(sc.op,port_reg());
++ uint32_t slot_state=(sc.slot&&sc.slot<=sc.maxslots)?(((uint32_t *)mem(OUTPUT))[3]>>27):15u;
++ uint32_t e0=((uint32_t *)mem(OUTPUT+32))[0]&7u;
++ uint32_t ein=sc.in?(((uint32_t *)mem(OUTPUT+sc.in*32))[0]&7u):9u;
++ uint32_t eout=sc.out?(((uint32_t *)mem(OUTPUT+sc.out*32))[0]&7u):9u;
++ printf("usbmsc: DIAG %s portsc=%08x ccs=%u pls=%u spd=%u usbsts=%08x crcr=%08x slot=%u slotstate=%u ep0=%u ep%u=%u ep%u=%u\n",
++     why,ps,ps&1u,(ps>>5)&15u,(ps>>10)&15u,rd(sc.op,4),rd(sc.op,0x18),
++     sc.slot,slot_state,e0,sc.in,ein,sc.out,eout);
++}
++
++/*
++ * Reset the port the way the boot path does -- and only the way the boot path
++ * does it.
++ *
++ * 0187 read PORTSC and wrote the whole value back with PR set. That value
++ * carried PLS=5 (RxDetect), and PLS is not a report: writing a non-zero link
++ * state is a command that forces the port into it. The port was told to go to
++ * RxDetect and stayed there, which is why 0187 recorded "the reset dropped a
++ * healthy port (pls 0 -> 5)" and why every later attempt began from a port
++ * that had been switched off on purpose. PORTSC may only ever be written with
++ * PP, PR, PRC and CSC -- commands and write-one-to-clear flags, never state.
++ *
++ * Right after PR the port correctly reads CCS=0, pls=5: that is the reset
++ * running, not a lost device. The boot path waits for PRC, and then the device
++ * is back with CCS and PED set within a few tens of milliseconds.
++ */
++static int usbmsc_port_reset(void) {
++ uint32_t o=port_reg();
++ wr(sc.op,o,PORTSC_PP|PORTSC_PR);
++ for(uint32_t t=0;t<50;t++) {
++  if(rd(sc.op,o)&PORTSC_PRC)break;
++  udelay(10000);
++ }
++ wr(sc.op,o,PORTSC_PP|PORTSC_PRC|PORTSC_CSC);
++ for(uint32_t t=0;t<200;t++) {
++  uint32_t ps=rd(sc.op,o);
++  if((ps&PORTSC_CCS)&&(ps&PORTSC_PED))return 0;
++  udelay(10000);
++ }
++ return ENODEV;
++}
++
++/* Recovery counts only if the reassembled transport carries a command.
++ * READ CAPACITY(10) runs CBW, data and CSW on both bulk pipes. */
++static int usbmsc_test(void) {
++ uint8_t cdb[10]={0x25,0,0,0,0,0,0,0,0,0};
++ return scsi(cdb,10,8,true);
++}
++
+ static int usbmsc_recover(void) {
++ if(usbmsc_in_recovering)return EIO;
+  printf("usbmsc: recovering BOT state (attempt %d)\n", usbmsc_recover_attempts + 1);
++ usbmsc_diag_dump("before recovery");
+ 
++ /*
++  * Give up instead of spinning.
++  *
++  * The previous version retried on every request with no limit and filled
++  * the log with 1212 identical attempts, each one costing a timeout: that is
++  * worse than failing quietly, because it starves everything else and turns
++  * one broken transfer into minutes of unusable disk.
++  */
+  if (usbmsc_recover_attempts >= USBMSC_RECOVER_MAX) {
+   if (!usbmsc_dead) {
+    printf("usbmsc: %d recovery attempts failed, device disabled until reboot\n",
+@@ -674,37 +762,67 @@
+   return EIO;
+  }
+  usbmsc_recover_attempts++;
++ usbmsc_in_recovering = true;
++ sc.failed=false;                 /* bot() refuses while this is set */
+ 
+  /*
+-  * Endpoint-level reset, which is what the spec prescribes after a stall and
+-  * the only thing the logs still justify trying.
++  * Bring the device up again rather than repair it in place.
+   *
+-  * This has now been measured rather than assumed:
+-  *   0187 reset the PORT  -> healthy port dropped to pls=5, device lost.
+-  *   0189 reset the CONTROLLER (HCRST) -> port came back Inactive (CCS=0).
+-  *   0191 cycled VBUS for 900 ms then HCRST -> still 000002a0, ENODEV.
+-  * Each recovery step that touched anything above the endpoint made the port
+-  * unreachable. The port was never the problem.
+-  *
+-  * Both commands below were previously rejected with TRB Error because they
+-  * carried no Slot ID; that is fixed above, so this path can finally run.
++  * k77 measured what in-place repair is worth on this controller: after one
++  * transaction error, Reset Endpoint and Set TR Dequeue Pointer answer TRB
++  * Error for DCI 1, 3 and 4 -- even for EP0 -- while the port still reads
++  * CCS=1, PED=1, pls=U0. A live port whose every endpoint command is rejected
++  * is not a stalled endpoint; it is a slot the controller no longer knows,
++  * which is exactly what a bus reset leaves behind. The only sequence that has
++  * ever produced a working device on this phone is the boot one: reset the
++  * port, then Enable Slot, Set Address, Set Configuration and Configure
++  * Endpoint from scratch.
+   */
+- sc.failed=false;                 /* bot() refuses while this is set */
+-
+- (void)usbmsc_reset_endpoint(1);
+- (void)usbmsc_set_dequeue(1,EP0);
+- if(sc.in){(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
+- if(sc.out){(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
+-
+- /* Clear a possible endpoint stall at the device level, then the BOT class
+-  * reset; both are best effort -- the transfers below work without them. */
+- udelay(20000);
+- (void)control(0x02,1,0,sc.in,0);
+- (void)control(0x02,1,0,sc.out,0);
+- udelay(20000);
+- int err=control(0x21,0xff,0,sc.iface,0);
+- if(err){printf("usbmsc: BOT class reset err=%d (continuing)\n",err);}
+-
++ int err=EIO;
++ for(unsigned pass=0;pass<2&&err;pass++) {
++  if(pass) {
++   /* A port reset fixes a device that is confused; only a device that stopped
++    * answering at all needs its power taken away and given back. */
++   printf("usbmsc: still failing, cycling VBUS\n");
++   (void)power_up_gap(500000);
++  }
++  (void)command(10,0,sc.slot<<24,NULL);        /* Disable Slot, best effort */
++  int pr=usbmsc_port_reset();
++  if(pr) {
++   printf("usbmsc: pass %u: no device after the port reset (%d) portsc=%08x\n",
++       pass+1,pr,rd(sc.op,port_reg()));
++   continue;
++  }
++  uint32_t ps=rd(sc.op,port_reg());
++  uint32_t speed=(ps>>PORTSC_SPEED_SHIFT)&15u;
++  if(speed>3) {
++   printf("usbmsc: pass %u: port came back at unsupported speed %u\n",pass+1,speed);
++   continue;
++  }
++  sc.speed=speed;
++  sc.mps_ep0=speed==1?8:64;
++  sc.in=0;sc.out=0;sc.mpsi=0;sc.mpso=0;sc.iface=0;
++  /* The command ring belongs to the controller and keeps its own dequeue
++   * position; the endpoint rings are rebuilt here, and Address Device and
++   * Configure Endpoint publish the new ring addresses to the controller. */
++  init_ring(&sc.ep0,EP0);init_ring(&sc.bin,BIN);init_ring(&sc.bout,BOUT);
++  sc.tag=0;
++  err=usbmsc_attach();
++  if(!err)err=usbmsc_test();
++  usbmsc_diag_dump(err?"pass failed":"pass ok");
++  printf("usbmsc: pass %u -> %d\n",pass+1,err);
++ }
++ usbmsc_in_recovering=false;
++ if(err) {
++  sc.failed=true;
++  /* One line, once: the condition has to be visible, not repeated per I/O. */
++  if(!usbmsc_dead) {
++   printf("usbmsc: %d recovery attempts failed, device disabled until reboot\n",
++       usbmsc_recover_attempts);
++  }
++  usbmsc_dead=true;
++  return EIO;
++ }
+  sc.failed=false;
+  usbmsc_recover_attempts=0;
+  printf("usbmsc: BOT state recovered\n");
+@@ -720,13 +838,15 @@
+  * ring, which is why bulk() takes the direction too. */
+ static int bot(const uint8_t *cdb,uint32_t cdblen,uint32_t length,bool in) {
+  if(sc.failed||length>DATA_SIZE||!cdblen||cdblen>16)return EIO;
+- uint32_t tag=++sc.tag,done=0;uint8_t *cbw=mem(CBW),*csw=mem(CSW);
++ uint32_t tag=++sc.tag,done=0,stage=1;uint8_t *cbw=mem(CBW),*csw=mem(CSW);
+  bzero(cbw,64);bzero(csw,64);
+  put32(cbw,0x43425355);put32(cbw+4,tag);put32(cbw+8,length);
+  cbw[12]=in?0x80:0x00;cbw[13]=0;cbw[14]=(uint8_t)cdblen;bcopy(cdb,cbw+15,cdblen);
+  int err=bulk(false,CBW,31,&done);
+  if(err||done!=31)goto transport_fail;
++ stage=2;
+  if(length){err=bulk(in,DATA,length,&done);if(err||done!=length)goto transport_fail;}
++ stage=3;
+  err=bulk(true,CSW,13,&done);
+  if(err||done!=13||le32(csw)!=0x53425355||le32(csw+4)!=tag||
+     le32(csw+8)>length||csw[12]>2)goto transport_fail;
+@@ -736,8 +856,13 @@
+  return 0;
+ transport_fail:
+  sc.failed=true;
+- printf("usbmsc: BOT transport stopped tag=%u err=%d bytes=%u done=%u csw=%08x\n",
+-     tag,err,length,done,le32(csw));
++ /* "err=5 bytes=16384" does not say which of the three stages broke, nor
++  * whether the data stage was a read or a write, and those answer different
++  * questions: CBW/CSW failures are the transport, a data failure is the
++  * device stalling a specific command. */
++ printf("usbmsc: BOT transport stopped tag=%u stage=%u%s err=%d bytes=%u done=%u csw=%08x\n",
++     tag,stage,stage==2?(in?" in":" out"):"",err,length,done,le32(csw));
++ usbmsc_diag_dump("transport error");
+  (void)usbmsc_recover();
+  return err?err:EIO;
+ }

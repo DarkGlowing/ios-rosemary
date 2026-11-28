@@ -1,0 +1,52 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -94,6 +94,27 @@
+ 
+ class IOMobileFramebufferUserClient;
+ 
++#if defined(ROSEMARY)
++/*
++ * An empty graphics accelerator service.
++ *
++ * QuartzCore (CAMetalContextCreate), SpringBoard and PosterBoard look the
++ * service up by class name IOAcceleratorES and, when nothing matches, poll for
++ * it 300 times 100 ms apart -- 30 s of a stalled process at every start, and
++ * in k77 the lookups never stopped: backboardd alone logged "IOK backboardd:
++ * matching ... IOAcceleratorES -> 0 found" hundreds of times. A service
++ * without MetalPluginName/MetalPluginClassName is found, is passed over by
++ * Metal, and ends the polling. There is no GPU driver behind it: this is a
++ * presence beacon, not an accelerator (idea taken from PirateDog228's
++ * rosemary tree, their patch 0167). rosemaryaccel=0 turns it off.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++#endif
++
+ class AppleCLCD : public IOMobileFramebuffer {
+ 	OSDeclareDefaultStructors(AppleCLCD);
+ 
+@@ -204,6 +225,21 @@
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++#if defined(ROSEMARY)
++	int accelOn = 1;
++	PE_parse_boot_argn("rosemaryaccel", &accelOn, sizeof(accelOn));
++	if (accelOn != 0) {
++		IOAcceleratorES *accel = OSTypeAlloc(IOAcceleratorES);
++		if (accel != NULL && accel->init()) {
++			accel->setName("rosemary-gpu");
++			if (accel->attach(this)) {
++				accel->registerService();
++				IOLog("ROSEMARY: empty IOAcceleratorES published, QuartzCore stops polling for it\n");
++			}
++		}
++		OSSafeReleaseNULL(accel);
++	}
++#endif
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
