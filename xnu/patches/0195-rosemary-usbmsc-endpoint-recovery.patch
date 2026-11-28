@@ -1,0 +1,224 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -623,28 +623,22 @@
+  * timing out. Parameter is the ring address with the DCS bit set; the status
+  * word carries the endpoint ID.
+  */
++/*
++ * Set TR Dequeue Pointer, TRB type 16.
++ *
++ * The TRB is four dwords: parameter in dwords 0-1, then dword 2 and dword 3.
++ * Dwords 0-1 carry the dequeue address with DCS set; **dword 2 is reserved**
++ * and **dword 3 carries both the Endpoint ID (bits 20:16) and the Slot ID
++ * (bits 31:24)**. This driver passed dci<<16 as the status argument -- that is
++ * dword 2, which the controller ignores -- so Endpoint ID arrived as 0 and
++ * every one of these commands answered TRB Error (completion code 5). Adding
++ * the Slot ID in 0192 was half the fix; the Endpoint ID was still in the wrong
++ * dword, which is why k77 still logged cc=5.
++ */
+ static int usbmsc_set_dequeue(uint32_t dci,uint32_t ring_off) {
+  uint64_t p=phys(ring_off)|1u;
+  uint32_t e[4];
+- /*
+-  * TRB layout matters here. For Set TR Dequeue Pointer (type 16) the
+-  * Endpoint ID goes in the STATUS dword, bits 20:16 -- NOT in the control
+-  * dword where command() puts its "extra" argument. Passing dci<<16 through
+-  * command() therefore left Endpoint ID = 0 and set flag bits instead, and
+-  * the controller answered TRB Error (completion code 5) every time, which
+-  * is the "completion type=33 dci=0 cc=5" triple in the log.
+-  *
+-  * Build the TRB directly: push(ring, param, status, control).
+-  */
+- /*
+-  * Control dword: TRB type in bits 15:10 and -- this is the part that was
+-  * missing -- Slot ID in bits 31:24. With Slot ID 0 the controller answered
+-  * TRB Error (cc=5) for every one of these, which is why no recovery ever
+-  * worked. command() already does this for Address Device and Configure
+-  * Endpoint (it receives sc.slot<<24 as 'extra'); these two were built with
+-  * push() directly and lost it.
+-  */
+- uint64_t trb=push(&sc.cmd,p,dci<<16,(sc.slot<<24)|(16u<<10));
++ uint64_t trb=push(&sc.cmd,p,0,(sc.slot<<24)|(dci<<16)|(16u<<10));
+  wr(sc.db,0,0);
+  if(event(33,trb,0,e)) {
+   printf("usbmsc: set dequeue dci=%u cc=%u\n",dci,e[2]>>24);
+@@ -654,17 +648,17 @@
+ }
+ 
+ /*
+- * Reset Endpoint, TRB type 15, Endpoint ID in status bits 20:16.
++ * Reset Endpoint, TRB type 15. Same layout as above: Endpoint ID in bits
++ * 20:16 and Slot ID in bits 31:24 of the CONTROL dword, dword 2 reserved.
+  *
+- * After a transaction error xHCI puts the endpoint in the Halted state, and
+- * Set TR Dequeue Pointer is refused with TRB Error while it stays there
+- * (which is the cc=5 for dci 1, 3 and 4 in the log). The spec's recovery is
+- * Reset Endpoint followed by Set TR Dequeue Pointer; reversing that order
+- * never works.
++ * This is the command for exactly the state k78 logged: after one transaction
++ * error the device context read slotstate=3 (Configured), ep0=Running,
++ * ep4=Running and ep3=2 (Halted) while the port was CCS=1, PED=1, U0. A
++ * halted endpoint on a configured slot is what Reset Endpoint exists for.
+  */
+ static int usbmsc_reset_endpoint(uint32_t dci) {
+  uint32_t e[4];
+- uint64_t trb=push(&sc.cmd,0,dci<<16,(sc.slot<<24)|(15u<<10));
++ uint64_t trb=push(&sc.cmd,0,0,(sc.slot<<24)|(dci<<16)|(15u<<10));
+  wr(sc.db,0,0);
+  if(event(33,trb,0,e)) {
+   printf("usbmsc: reset endpoint dci=%u cc=%u\n",dci,e[2]>>24);
+@@ -739,18 +733,65 @@
+  return scsi(cdb,10,8,true);
+ }
+ 
++/*
++ * Put the transport back together without touching the slot or the port.
++ *
++ * k78 pinned the failure down: BOT stopped at stage 3 (the CSW read) with the
++ * data stage complete -- 16384 bytes delivered, csw=00000000 -- and the DIAG
++ * line taken at that instant read slotstate=3, ep0=1, ep3=2, ep4=1. One bulk
++ * endpoint was Halted, everything else was healthy: slot configured, port up,
++ * EP0 running. That is the textbook Reset Endpoint case, and it is also the
++ * only recovery that cannot lose the device, which the port reset demonstrably
++ * can: after PR this DWC3 does not re-detect the stick inside two seconds, and
++ * a VBUS cycle without a controller reset afterwards leaves PORTSC at
++ * 000002a0 (CCS=0) just like 0189 and 0191 recorded.
++ *
++ * Ring memory is rebuilt before the controller is re-pointed at it: after a
++ * halt the controller's dequeue and our producer index disagree, and both
++ * rings have to start clean for the next command to be accepted.
++ */
++static int usbmsc_ep_recover(void) {
++ int err=0,e2;
++
++ init_ring(&sc.ep0,EP0);
++ (void)usbmsc_reset_endpoint(1);
++ if((e2=usbmsc_set_dequeue(1,EP0)))err=e2;
++
++ if(sc.in) {
++  init_ring(&sc.bin,BIN);
++  (void)usbmsc_reset_endpoint(sc.in);
++  if((e2=usbmsc_set_dequeue(sc.in,BIN)))err=e2;
++ }
++ if(sc.out) {
++  init_ring(&sc.bout,BOUT);
++  (void)usbmsc_reset_endpoint(sc.out);
++  if((e2=usbmsc_set_dequeue(sc.out,BOUT)))err=e2;
++ }
++ udelay(5000);
++
++ /*
++  * An xHCI halt is not a device-side stall, but a transaction error can leave
++  * both: clear ENDPOINT_HALT on the pipes, then ask the bridge to drop
++  * whatever it still had queued with the BOT class reset. Best effort -- the
++  * READ CAPACITY below is what decides whether any of this worked.
++  */
++ (void)control(0x02,1,0,sc.in,0);
++ (void)control(0x02,1,0,sc.out,0);
++ udelay(20000);
++ e2=control(0x21,0xff,0,sc.iface,0);
++ if(e2)printf("usbmsc: BOT class reset err=%d (continuing)\n",e2);
++
++ return err;
++}
++
+ static int usbmsc_recover(void) {
+  if(usbmsc_in_recovering)return EIO;
+  printf("usbmsc: recovering BOT state (attempt %d)\n", usbmsc_recover_attempts + 1);
+  usbmsc_diag_dump("before recovery");
+ 
+  /*
+-  * Give up instead of spinning.
+-  *
+-  * The previous version retried on every request with no limit and filled
+-  * the log with 1212 identical attempts, each one costing a timeout: that is
+-  * worse than failing quietly, because it starves everything else and turns
+-  * one broken transfer into minutes of unusable disk.
++  * Give up instead of spinning. The count is reset by a success, so this is
++  * "four failures in a row", not "four in a boot".
+   */
+  if (usbmsc_recover_attempts >= USBMSC_RECOVER_MAX) {
+   if (!usbmsc_dead) {
+@@ -763,59 +804,37 @@
+  }
+  usbmsc_recover_attempts++;
+  usbmsc_in_recovering = true;
+- sc.failed=false;                 /* bot() refuses while this is set */
++ sc.failed=false;                 /* bot() and control() refuse while set */
++ sc.tag=0;                        /* BOT tags restart from a known point */
++
++ /* Stage 1: endpoints only. Cheap, and it cannot lose the device. */
++ int err=usbmsc_ep_recover();
++ if(!err)err=usbmsc_test();
++ usbmsc_diag_dump(err?"endpoint recovery failed":"endpoint recovery ok");
++ printf("usbmsc: endpoint recovery -> %d\n",err);
+ 
+  /*
+-  * Bring the device up again rather than repair it in place.
+-  *
+-  * k77 measured what in-place repair is worth on this controller: after one
+-  * transaction error, Reset Endpoint and Set TR Dequeue Pointer answer TRB
+-  * Error for DCI 1, 3 and 4 -- even for EP0 -- while the port still reads
+-  * CCS=1, PED=1, pls=U0. A live port whose every endpoint command is rejected
+-  * is not a stalled endpoint; it is a slot the controller no longer knows,
+-  * which is exactly what a bus reset leaves behind. The only sequence that has
+-  * ever produced a working device on this phone is the boot one: reset the
+-  * port, then Enable Slot, Set Address, Set Configuration and Configure
+-  * Endpoint from scratch.
++  * Stage 2: rebuild the controller and the device from scratch, the sequence
++  * that has worked at every cold boot. Only reached if the endpoints could not
++  * be repaired, which by then means the slot itself is gone.
+   */
+- int err=EIO;
+- for(unsigned pass=0;pass<2&&err;pass++) {
+-  if(pass) {
+-   /* A port reset fixes a device that is confused; only a device that stopped
+-    * answering at all needs its power taken away and given back. */
+-   printf("usbmsc: still failing, cycling VBUS\n");
+-   (void)power_up_gap(500000);
+-  }
+-  (void)command(10,0,sc.slot<<24,NULL);        /* Disable Slot, best effort */
+-  int pr=usbmsc_port_reset();
+-  if(pr) {
+-   printf("usbmsc: pass %u: no device after the port reset (%d) portsc=%08x\n",
+-       pass+1,pr,rd(sc.op,port_reg()));
+-   continue;
+-  }
+-  uint32_t ps=rd(sc.op,port_reg());
+-  uint32_t speed=(ps>>PORTSC_SPEED_SHIFT)&15u;
+-  if(speed>3) {
+-   printf("usbmsc: pass %u: port came back at unsupported speed %u\n",pass+1,speed);
+-   continue;
++ if(err) {
++  printf("usbmsc: endpoints unrecoverable, restarting the controller\n");
++  usbmsc_skip_power=false;         /* let start_controller() cycle VBUS */
++  int r=start_controller();
++  if(r) {
++   printf("usbmsc: controller restart failed (%d)\n",r);
++  } else {
++   err=usbmsc_attach();
++   if(!err)err=usbmsc_test();
++   usbmsc_diag_dump(err?"restart failed":"restart ok");
++   printf("usbmsc: controller restart -> %d\n",err);
+   }
+-  sc.speed=speed;
+-  sc.mps_ep0=speed==1?8:64;
+-  sc.in=0;sc.out=0;sc.mpsi=0;sc.mpso=0;sc.iface=0;
+-  /* The command ring belongs to the controller and keeps its own dequeue
+-   * position; the endpoint rings are rebuilt here, and Address Device and
+-   * Configure Endpoint publish the new ring addresses to the controller. */
+-  init_ring(&sc.ep0,EP0);init_ring(&sc.bin,BIN);init_ring(&sc.bout,BOUT);
+-  sc.tag=0;
+-  err=usbmsc_attach();
+-  if(!err)err=usbmsc_test();
+-  usbmsc_diag_dump(err?"pass failed":"pass ok");
+-  printf("usbmsc: pass %u -> %d\n",pass+1,err);
+  }
++
+  usbmsc_in_recovering=false;
+  if(err) {
+   sc.failed=true;
+-  /* One line, once: the condition has to be visible, not repeated per I/O. */
+   if(!usbmsc_dead) {
+    printf("usbmsc: %d recovery attempts failed, device disabled until reboot\n",
+        usbmsc_recover_attempts);
