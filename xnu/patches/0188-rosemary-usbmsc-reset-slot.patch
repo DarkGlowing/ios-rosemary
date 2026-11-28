@@ -1,0 +1,123 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -618,93 +618,39 @@
+ 
+ static int usbmsc_recover(void) {
+  printf("usbmsc: recovering BOT state\n");
+- /* Port state tells whether the device is still with us: CCS/PED clear or
+-  * PLS in Disabled/Inactive means the port dropped after a transaction
+-  * error, and no command on the slot can succeed until it is reset. */
+- if (sc.op) {
+-  uint32_t ps = rd(sc.op, 0x400 + (sc.port ? sc.port - 1 : 0) * 16);
+-  printf("usbmsc: portsc=%08x ccs=%u ped=%u pls=%u\n",
+-      ps, ps & 1u, (ps >> 1) & 1u, (ps >> 5) & 15u);
+- }
+- /*
+-  * This mirrors start_controller()'s bring-up exactly, because that is the
+-  * only sequence proven to work on this controller. The previous version
+-  * shifted the event-ring registers by 0x10 (ERSTSZ/ERSTBA/ERDP went to
+-  * rt+0x10/0x18/0x20 instead of rt+0x08/0x10/0x18), so the event ring was
+-  * never configured and every later command timed out as
+-  * "timeout type=33 dci=0" -- command rings get answered only through that
+-  * ring.
+-  *
+-  *   rt + 0x00  IMAN     interrupt enable
+-  *   rt + 0x04  IMOD     moderation
+-  *   rt + 0x08  ERSTSZ   event ring segment table size
+-  *   rt + 0x10  ERSTBA   segment table base (64-bit)
+-  *   rt + 0x18  ERDP     dequeue pointer (64-bit)
+-  */
+-
+- /* 0. stop the controller before touching its memory */
+- wr(sc.op,0,0);
+- if(bits(sc.op,4,1,1,200000)) {
+-  printf("usbmsc: recovery: controller did not halt\n");
+- }
+ 
+  /*
+-  * 1. fresh command and transfer rings only.
++  * Reset the slot, not the port.
+   *
+-  * Not a whole-pool bzero: that also wiped OUTPUT (0x5000), the device
+-  * context that holds this slot's endpoint contexts. With those zeroed the
+-  * endpoints sit in Disabled state, and the Set TR Dequeue Pointer commands
+-  * below then answer TRB Error (completion code 5) -- which is exactly what
+-  * the log shows: three "completion type=33 dci=0 cc=5" in a row. DCBAA and
+-  * the device context are left alone; they stay valid from bring-up.
+-  */
+- init_ring(&sc.cmd,CMD);init_ring(&sc.ep0,EP0);
+- init_ring(&sc.bin,BIN);init_ring(&sc.bout,BOUT);
+- sc.ei=0;sc.ec=1;sc.tag=0;
+-
+- uint32_t *erst=(uint32_t *)mem(ERST);
+- erst[0]=(uint32_t)phys(EVT);erst[1]=(uint32_t)(phys(EVT)>>32);erst[2]=NT;
+- sync_dma(0,POOL_SIZE);
+-
+- /* 2. program the controller, same values and same order as bring-up */
+- wr64(sc.op,0x18,phys(CMD)|1);          /* CRCR, ring cycle 1 */
+- wr64(sc.op,0x30,phys(DCBAA));          /* DCBAAP */
+- wr(sc.op,0x38,sc.maxslots);            /* CONFIG */
+- wr(sc.rt,0,2);wr(sc.rt,4,0);wr(sc.rt,8,1);
+- wr64(sc.rt,0x10,phys(ERST));wr64(sc.rt,0x18,phys(EVT));
+- wr(sc.op,0,1);                         /* USBCMD.RS */
+- if(bits(sc.op,4,1,0,100000)) {
+-  printf("usbmsc: recovery: controller did not start\n");
+- }
+-
+- /*
+-  * 3. Reset the port and bring the device up again.
++  * 0187 reset the port and that made things worse in a very clear way:
++  *
++  *   usbmsc: portsc=00000e03 ccs=1 ped=1 pls=0     before: healthy, U0
++  *   usbmsc: post-reset portsc=000002a0 pls=5      after: Inactive
++  *   usbmsc: port not enabled after reset, giving up recovery
++  *
++  * The port was fine all along -- connected, enabled, running -- and driving
++  * PR on it simply dropped the device, after which the 162 recovery attempts
++  * that followed had nothing to talk to. A busy port must not be reset.
+   *
+-  * Endpoint-level recovery (Reset Endpoint + Set TR Dequeue Pointer) was
+-  * tried first and every one of those commands came back TRB Error, even
+-  * Reset Endpoint on EP0, while the port itself read ccs=1 ped=1 pls=0.
+-  * A valid port with an unusable slot means the device's address is gone --
+-  * a transaction error is followed by a bus reset -- so the slot has to be
+-  * re-established, not repaired.
++  * What actually needs rebuilding is the slot: after a transaction error the
++  * device's endpoint is halted and its slot context is unusable. Disable
++  * Slot (TRB 10) frees the old one, then the same usbmsc_attach() that ran
++  * at boot establishes a fresh slot, address and endpoints on the port that
++  * was always there.
+   */
+- uint32_t o=0x400+(sc.port?sc.port-1:0)*16;
+- uint32_t ps=rd(sc.op,o);
+- wr(sc.op,o,(ps&((15u<<5)|(1u<<9)))|(1u<<9)|(1u<<4));   /* PP + PR */
+- for(uint32_t t=0;t<40;t++) {
+-  ps=rd(sc.op,o);if(ps&(1u<<21))break;udelay(10000);        /* PRC */
++ if (sc.slot) {
++  (void)command(10,0,sc.slot<<24,NULL);        /* Disable Slot */
++  udelay(20000);
+  }
+- wr(sc.op,o,(ps&((15u<<5)|(1u<<9)))|(1u<<9)|(1u<<21)|(1u<<17));
+- udelay(50000);
+- ps=rd(sc.op,o);
+- printf("usbmsc: post-reset portsc=%08x pls=%u speed=%u\n",ps,(ps>>5)&15u,(ps>>10)&15u);
+- if(!(ps&1u)||!((ps>>1)&1u)) {
+-  /* Port did not come back: nothing to do at the slot level. */
+-  printf("usbmsc: port not enabled after reset, giving up recovery\n");
+-  sc.failed=true;
+-  return EIO;
+- }
+- sc.failed=false;                 /* allow usbmsc_attach() to talk again */
+- if(usbmsc_attach()) {
++
++ /* attach() fills these in while parsing the configuration, and it refuses
++  * a device that already has them set. */
++ sc.in=0;sc.out=0;sc.mpsi=0;sc.mpso=0;sc.iface=0;sc.slot=0;
++
++ /* Let attach() talk: it issues commands that would otherwise be refused
++  * because this flag is what bot() checks. */
++ sc.failed=false;
++ if (usbmsc_attach()) {
+   printf("usbmsc: re-attach failed, device unusable\n");
+   sc.failed=true;
+   return EIO;
