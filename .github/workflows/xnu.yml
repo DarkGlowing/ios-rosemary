@@ -25,6 +25,10 @@ concurrency:
   group: xnu-${{ github.ref }}
   cancel-in-progress: true
 
+# Needed only by the release step below, which republishes the kernel asset.
+permissions:
+  contents: write
+
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
@@ -123,3 +127,25 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+      # An actions artifact can only be downloaded with a token. A release asset
+      # can be fetched by anyone, which lets the kernel be packed into a boot
+      # image from a machine that has no credentials -- one download URL that
+      # always points at the newest build.
+      - name: Publish kernel to the ci-kernel release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=ci-kernel
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "CI kernels" \
+              --notes "Rolling build of kernel.development.rosemary; overwritten by every run." >/dev/null
+          if [ -f out/kernel.development.rosemary ]; then
+            gh release upload "$TAG" out/kernel.development.rosemary out/SHA256SUMS --clobber
+            gh release view "$TAG" --json assets \
+              --jq '.assets[] | "\(.name) \(.size) bytes"'
+          else
+            echo "no kernel in out/, nothing to publish"
+          fi
+
