@@ -1,0 +1,74 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -519,7 +519,18 @@
+  struct usb_ring *r=in?&sc.bin:&sc.bout;
+  uint32_t dci=in?sc.in:sc.out,e[4];
+  if(in)sync_dma(off,size);else clean(off,size);
+- uint64_t p=push(r,phys(off),size,(1u<<10)|(1u<<5));
++ /*
++  * Normal TRB: type 1 (bits 10-15), ISP (bit 5) and -- the part that was
++  * missing -- IOC (bit 16).
++  *
++  * ISP alone only asks for an event on a SHORT packet. A transfer that
++  * arrives with exactly `size` bytes generates nothing, so event() spun for
++  * its whole budget and the caller saw a timeout even though the data was
++  * there. That is the "done=0" and "timeout type=32" pair in the log, and
++  * the retries that followed are what disturbed the transport badly enough
++  * to make the controller start refusing commands.
++  */
++ uint64_t p=push(r,phys(off),size,(1u<<10)|(1u<<5)|(1u<<16));
+  wr(sc.db,sc.slot*4,dci);int err=event(32,p,dci,e);
+  if(in)sync_dma(off,size);
+  if(err)return err;
+@@ -570,8 +581,36 @@
+  return 0;
+ }
+ 
++/*
++ * Reset Endpoint, TRB type 15, Endpoint ID in status bits 20:16.
++ *
++ * After a transaction error xHCI puts the endpoint in the Halted state, and
++ * Set TR Dequeue Pointer is refused with TRB Error while it stays there
++ * (which is the cc=5 for dci 1, 3 and 4 in the log). The spec's recovery is
++ * Reset Endpoint followed by Set TR Dequeue Pointer; reversing that order
++ * never works.
++ */
++static int usbmsc_reset_endpoint(uint32_t dci) {
++ uint32_t e[4];
++ uint64_t trb=push(&sc.cmd,0,dci<<16,(15u<<10));
++ wr(sc.db,0,0);
++ if(event(33,trb,0,e)) {
++  printf("usbmsc: reset endpoint dci=%u cc=%u\n",dci,e[2]>>24);
++  return EIO;
++ }
++ return 0;
++}
++
+ static int usbmsc_recover(void) {
+  printf("usbmsc: recovering BOT state\n");
++ /* Port state tells whether the device is still with us: CCS/PED clear or
++  * PLS in Disabled/Inactive means the port dropped after a transaction
++  * error, and no command on the slot can succeed until it is reset. */
++ if (sc.op) {
++  uint32_t ps = rd(sc.op, 0x400 + (sc.port ? sc.port - 1 : 0) * 16);
++  printf("usbmsc: portsc=%08x ccs=%u ped=%u pls=%u\n",
++      ps, ps & 1u, (ps >> 1) & 1u, (ps >> 5) & 15u);
++ }
+  /*
+   * This mirrors start_controller()'s bring-up exactly, because that is the
+   * only sequence proven to work on this controller. The previous version
+@@ -626,9 +665,12 @@
+  /* 3. point every endpoint back at the start of its rebuilt ring. This has
+   * to come after RUN: xHCI only accepts Set TR Dequeue Pointer while the
+   * controller is running. */
++ /* Halted endpoints first, then re-point them: the reverse order is
++  * rejected by the controller. */
++ (void)usbmsc_reset_endpoint(1);
+  (void)usbmsc_set_dequeue(1,EP0);
+- if(sc.in){(void)usbmsc_set_dequeue(sc.in,BIN);}
+- if(sc.out){(void)usbmsc_set_dequeue(sc.out,BOUT);}
++ if(sc.in){(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
++ if(sc.out){(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
+  sc.ei=0;sc.ec=1;
+  wr64(sc.rt,0x18,phys(EVT));            /* ERDP: restart the event segment */
+ 
