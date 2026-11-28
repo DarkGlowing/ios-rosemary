@@ -1,0 +1,60 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -582,11 +582,28 @@
+  return 0;
+ }
+ 
++/*
++ * The PHY and controller settings that a link-level failure depends on, in one
++ * line, so the state before the first error can be compared with the state at
++ * the error. Registers are from the DWC3 programming model: 0xc200 GUSB2PHYCFG,
++ * 0xc700 DCTL, 0xc704 DCTL second word, 0xc110 GCTL.
++ */
++static void usbmsc_diag_dump(const char *why);
++
++static void usbmsc_phy_dump(const char *why) {
++ printf("usbmsc: PHY %s gctl=%08x phycfg=%08x dctl=%08x gsts=%08x portsc=%08x\n",
++     why,rd(sc.usb,0xc110),rd(sc.usb,0xc200),rd(sc.usb,0xc700),
++     rd(sc.usb,0xc118),rd(sc.op,port_reg()));
++}
++
+ static int enumerate(void) {
+  printf("usbmsc: enumerate start\n");
+  int err=start_controller();if(err)return err;
+  printf("usbmsc: controller ready\n");
+- return usbmsc_attach();
++ err=usbmsc_attach();
++ if(!err)usbmsc_diag_dump("after attach");
++ if(!err)usbmsc_phy_dump("after attach");
++ return err;
+ }
+ static int bulk(bool in,uint32_t off,uint32_t size,uint32_t *actual) {
+  if(!size||size>DATA_SIZE||off>POOL_SIZE-size)return EINVAL;
+@@ -699,8 +716,9 @@
+  uint32_t e0=((uint32_t *)mem(OUTPUT+32))[0]&7u;
+  uint32_t ein=sc.in?(((uint32_t *)mem(OUTPUT+sc.in*32))[0]&7u):9u;
+  uint32_t eout=sc.out?(((uint32_t *)mem(OUTPUT+sc.out*32))[0]&7u):9u;
+- printf("usbmsc: DIAG %s portsc=%08x ccs=%u pls=%u spd=%u usbsts=%08x crcr=%08x slot=%u slotstate=%u ep0=%u ep%u=%u ep%u=%u\n",
+-     why,ps,ps&1u,(ps>>5)&15u,(ps>>10)&15u,rd(sc.op,4),rd(sc.op,0x18),
++ printf("usbmsc: DIAG %s portsc=%08x ccs=%u pls=%u spd=%u usbsts=%08x crcr=%08x%08x cmd=%08x slot=%u slotstate=%u ep0=%u ep%u=%u ep%u=%u\n",
++     why,ps,ps&1u,(ps>>5)&15u,(ps>>10)&15u,rd(sc.op,4),
++     rd(sc.op,0x1c),rd(sc.op,0x18),rd(sc.op,0x1c-0x14),
+      sc.slot,slot_state,e0,sc.in,ein,sc.out,eout);
+ }
+ 
+@@ -933,6 +951,15 @@
+  }
+  for(unsigned attempt=0;attempt<3;attempt++) {
+   int err=bot(cdb,cdblen,length,in);
++  /*
++   * A single Transaction Error used to end the boot: bot() clears sc.failed
++   * only if recovery works, and recovery cannot work once the command ring
++   * starts answering with the same error. Retry the command itself first --
++   * one CRC error on one CBW is not a dead device, and the driver has no other
++   * way to find out that the link is fine again. Only a second consecutive
++   * failure goes to recovery.
++   */
++  if(err==EIO&&!sc.failed)continue;
+   if(!err||sc.failed)return err;
+   /* REQUEST SENSE is always an IN transfer. */
+   uint8_t sense[6]={3,0,0,0,18,0};
