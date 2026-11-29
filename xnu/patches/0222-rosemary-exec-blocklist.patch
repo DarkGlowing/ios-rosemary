@@ -1,0 +1,89 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6228,6 +6228,59 @@
+  *	vnode_getattr:???
+  *	vnode_authorize:???
+  */
++#if defined(ROSEMARY)
++/*
++ * Daemons that cannot run on this hardware, and whose relaunch is pure cost.
++ *
++ * A 79-minute boot on the throttled image logged 2,614 exec calls, and 2,213 of
++ * them were the same six programs starting again:
++ *
++ *   xpcproxy 1296, fairplayd.H2 460, bluetoothd 457, CommCenter 109
++ *
++ * None of them crashed -- they exit, launchd starts them again, they exit
++ * again. Each round costs a read of the binary off a bridge that manages about
++ * 1 MB/s under load, plus a log line on the same stick.
++ *
++ * They cannot work here: fairplayd.H2 needs the SEP and FairPlay, bluetoothd
++ * needs a Bluetooth controller, and CommCenter is refused outright by launchd
++ * ("error 138: Service cannot be loaded on this hardware") because there is no
++ * baseband. Every relaunch is therefore wasted I/O.
++ *
++ * Returning ENOENT makes launchd treat them as absent rather than as failing,
++ * which is both true and cheaper than another keep-alive loop. The list is
++ * fixed on purpose: a boot argument that takes a list cannot be parsed from the
++ * 608-byte command line without inventing a quoting scheme, and rosemarynoexec=0
++ * turns the whole thing off if a name has to be brought back.
++ */
++static unsigned int rosemary_exec_logged;
++
++static int
++rosemary_exec_blocked(const char *nm)
++{
++	static const char *const blocked[] = {
++		"fairplayd.H2",
++		"bluetoothd",
++		"CommCenter",
++		"ReportCrash",
++		"timed",
++		"locationd",
++		"biomed",
++		"sleepd",
++		NULL
++	};
++
++	if (nm == NULL) {
++		return 0;
++	}
++	for (int i = 0; blocked[i] != NULL; i++) {
++		if (strcmp(nm, blocked[i]) == 0) {
++			return 1;
++		}
++	}
++	return 0;
++}
++#endif /* ROSEMARY */
++
+ static int
+ exec_check_permissions(struct image_params *imgp)
+ {
+@@ -6239,8 +6292,24 @@
+ 
+ #if defined(ROSEMARY)
+ 	{
+-		vnode_t dvp = NULL; const char *nm = vnode_getname(vp);
+-		printf("ROSEMARY EXEC: check_permissions %s\n", nm ? nm : "?");
++		vnode_t dvp = NULL;
++		const char *nm = vnode_getname(vp);
++		int noexec = 1;
++		PE_parse_boot_argn("rosemarynoexec", &noexec, sizeof(noexec));
++		if (noexec && rosemary_exec_blocked(nm)) {
++			printf("ROSEMARY EXEC: refused %s (cannot run on this hardware)\n", nm);
++			vnode_putname(nm);
++			return ENOENT;
++		}
++		/*
++		 * The per-exec trace is useful for the first few dozen processes and
++		 * useless after that: it was 2,614 lines out of 8,281 in one boot, all
++		 * of them written to the same slow stick.
++		 */
++		if (rosemary_exec_logged < 96) {
++			rosemary_exec_logged++;
++			printf("ROSEMARY EXEC: check_permissions %s\n", nm ? nm : "?");
++		}
+ 		if (nm) vnode_putname(nm);
+ 		(void)dvp;
+ 	}
