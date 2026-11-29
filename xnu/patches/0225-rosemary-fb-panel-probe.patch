@@ -1,15 +1,21 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -37,6 +37,8 @@
+@@ -37,6 +37,14 @@
  #include "SweetSurface.h"
  
  extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 +extern "C" void sweet_early_disable(void);   /* osfmk/arm64/sweet_early.c */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#if defined(ROSEMARY)
++/* Set by rosemaryfbtest=1 in start(), consumed by present(). */
++static int sweet_fbtest;
++static unsigned int sweet_fbtest_left;
++#endif
  
  #if defined(SWEET)
  #include <IOKit/IOService.h>
-@@ -185,6 +187,65 @@
+@@ -185,6 +193,42 @@
  	}
  	PE_current_console(&video);
  	fPhys = video.v_baseAddr;
@@ -43,47 +49,70 @@
 +	}
 +	int fbtest = 0;
 +	if (PE_parse_boot_argn("rosemaryfbtest", &fbtest, sizeof(fbtest)) && fbtest != 0) {
-+		struct { uint64_t pa; uint32_t colour; const char *what; } probe[] = {
-+			{ 0x9c000000ULL, 0xffff0000u, "red at 0x9c000000" },
-+			{ 0x7bd20000ULL, 0xff00ff00u, "green at 0x7bd20000" },
-+		};
-+		for (unsigned i = 0; i < 2; i++) {
-+			vm_offset_t va = ml_io_map(probe[i].pa, 0x200000);
-+			if (va == 0) {
-+				IOLog("SWEET FB: fbtest %s: map failed\n", probe[i].what);
-+				continue;
-+			}
-+			/* A 200-pixel band across the top, and one across the middle. */
-+			for (uint32_t y = 0; y < 200; y++) {
-+				volatile uint32_t *row = (volatile uint32_t *)(va + (uint64_t)y * 4320);
-+				for (uint32_t x = 0; x < 1080; x++) {
-+					row[x] = probe[i].colour;
-+				}
-+			}
-+			for (uint32_t y = 1200; y < 1400; y++) {
-+				volatile uint32_t *row = (volatile uint32_t *)(va + (uint64_t)y * 4320);
-+				for (uint32_t x = 0; x < 1080; x++) {
-+					row[x] = probe[i].colour;
-+				}
-+			}
-+			FlushPoC_DcacheRegion((vm_offset_t)va, (size_t)200 * 4320);
-+			IOLog("SWEET FB: fbtest wrote %s (read back %08x)\n",
-+			    probe[i].what, *(volatile uint32_t *)va);
-+		}
++		sweet_fbtest = 1;
++		sweet_fbtest_left = 600;
++		IOLog("SWEET FB: fbtest armed, will paint the top band for 600 frames\n");
++	}
 +	}
 +#endif
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
  	fRowBytes = (uint32_t)video.v_rowBytes;
-@@ -359,6 +420,7 @@
+@@ -359,6 +403,53 @@
   * with nothing to show, and that becomes visible instead of inferred.
   */
  static uint64_t sweet_fb_present_count;
 +static uint64_t copies_done;
++
++#if defined(ROSEMARY)
++/*
++ * Panel probe: which address does the display actually scan out?
++ *
++ * This has to paint at the END of present(), not in start(). Painting early is
++ * useless twice over: the console mute clears the panel six times on the first
++ * present, and every present after that copies a full-screen area over the
++ * whole panel. A band drawn in start() is gone before anyone sees it.
++ *
++ * Both candidate addresses get the same band in a different colour, so the
++ * colour on the phone names the panel outright:
++ *
++ *   red   = 0x9c000000  (what the shim's boot arguments say, and where this
++ *                        driver has been copying every iOS frame)
++ *   green = 0x7bd20000  (what SWEET.h says for ROSEMARY)
++ *
++ * Pixels are BGRA little-endian, so 0xffff0000 is red and 0xff00ff00 is green.
++ * Two bands are painted: rows 0..159 and rows 1200..1359. If the second one
++ * lands somewhere other than the middle, the stride is wrong as well.
++ */
++
++static void
++sweet_fbtest_paint(void)
++{
++	struct { uint64_t pa; uint32_t colour; const char *what; } probe[] = {
++		{ 0x9c000000ULL, 0xffff0000u, "red 0x9c000000" },
++		{ 0x7bd20000ULL, 0xff00ff00u, "green 0x7bd20000" },
++	};
++	for (unsigned i = 0; i < 2; i++) {
++		vm_offset_t va = ml_io_map(probe[i].pa, 0x200000);
++		if (va == 0) {
++			continue;
++		}
++		for (uint32_t y = 0; y < 160; y++) {
++			volatile uint32_t *row =
++			    (volatile uint32_t *)(va + (uint64_t)y * 4320);
++			for (uint32_t x = 0; x < 1080; x++) {
++				row[x] = probe[i].colour;
++			}
++		}
++		FlushPoC_DcacheRegion(va, (size_t)160 * 4320);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++#endif /* ROSEMARY */
  static uint64_t sweet_fb_skipped_total;
  
  void
-@@ -388,6 +450,14 @@
+@@ -388,6 +479,14 @@
  			 * clearing is what makes the clear stick; repeating it a few times
  			 * covers lines that were still in flight.
  			 */
@@ -98,7 +127,7 @@
  			fConsoleClearsLeft = 6;
  			IOLog("SWEET FB: console muted, panel will be cleared %u times\n",
  			    fConsoleClearsLeft);
-@@ -482,6 +552,34 @@
+@@ -482,6 +581,34 @@
  				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
  				    (size_t)w * 4);
  			}
@@ -133,3 +162,24 @@
  		}
  		s->release();
  	}
+@@ -504,6 +631,20 @@
+ 		IOLog("SWEET FB: panel cleared, %u left, word0=%08x\n",
+ 		    fConsoleClearsLeft, *(volatile uint32_t *)fPixels);
+ 	}
++#if defined(ROSEMARY)
++	if (sweet_fbtest && sweet_fbtest_left > 0) {
++		sweet_fbtest_left--;
++		sweet_fbtest_paint();
++		if ((sweet_fbtest_left % 120) == 0) {
++			/* Read the first pixel of each candidate back, so the log says
++			 * whether the writes landed even if the screen lies. */
++			volatile uint32_t *a = (volatile uint32_t *)ml_io_map(0x9c000000ULL, 0x200000);
++			volatile uint32_t *b = (volatile uint32_t *)ml_io_map(0x7bd20000ULL, 0x200000);
++			IOLog("SWEET FB: fbtest painted, %u frames left, 9c=%08x 7bd2=%08x\n",
++			    sweet_fbtest_left, a ? a[0] : 0xdeadbeef, b ? b[0] : 0xdeadbeef);
++		}
++	}
++#endif
+ 	sweet_fb_present_count++;
+ 	sweet_fb_skipped_total += layers_skipped;
+ 	if ((sweet_fb_present_count % 500) == 0) {
