@@ -1,0 +1,71 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -104,6 +104,13 @@
+  struct usb_ring cmd, ep0, bin, bout;
+  dev_t dev;
+  bool ready, failed, transport_error;
++ /*
++  * Transport bookkeeping. One cc=4 in a log says nothing about cause; the same
++  * error plus "after 4127 transfers, last one 3 ms ago, at lba 24467984" says
++  * whether it is cumulative, regional or random. These count every transfer
++  * and remember where and when the last good one was.
++  */
++ uint64_t xf_ok, xf_fail, last_ok_lba, last_ok_at, cur_lba;
+ } sc;
+ 
+ /*
+@@ -721,6 +728,9 @@
+  uint32_t remaining=e[2]&0xffffff;
+  if(remaining>size)return EIO;
+  *actual=size-remaining;
++ sc.xf_ok++;
++ sc.last_ok_lba=sc.cur_lba;
++ sc.last_ok_at=mach_absolute_time();
+  return 0;
+ }
+ /*
+@@ -1031,6 +1041,22 @@
+      tag,stage,stage==2?(in?" in":" out"):"",err,length,done,le32(csw));
+  usbmsc_diag_dump("transport error");
+  sc.transport_error=true;
++ sc.xf_fail++;
++ {
++  uint64_t now=mach_absolute_time();
++  /* mach_absolute_time is in timebase units, not nanoseconds; let the kernel
++   * do the conversion or the gap would be a meaningless number. */
++  uint64_t dt_ms=0;
++  if(sc.last_ok_at&&now>sc.last_ok_at) {
++   uint64_t ns=0;
++   absolutetime_to_nanoseconds(now-sc.last_ok_at,&ns);
++   dt_ms=ns/1000000ull;
++  }
++  printf("usbmsc: TRANSPORT FAIL ok=%llu fail=%llu last_ok_lba=%llu now_lba=%llu gap_ms=%llu dci=%u dir=%s stage=%u\n",
++      (unsigned long long)sc.xf_ok,(unsigned long long)sc.xf_fail,
++      (unsigned long long)sc.last_ok_lba,(unsigned long long)sc.cur_lba,
++      (unsigned long long)dt_ms,in?sc.in:sc.out,in?"in":"out",stage);
++ }
+  return err?err:EIO;
+ }
+ /*
+@@ -1336,8 +1362,11 @@
+       (unsigned long long)(sc.base_lba+2048+(uint64_t)firstB*step),errB);
+  else
+   printf("usbmsc: SELFTEST scattered ok=%u fail=0\n",okB);
+- printf("usbmsc: SELFTEST SUMMARY contiguous=%u/%u scattered=%u/%u dead=%u\n",
+-     okA,okA+badA,okB,okB+badB,usbmsc_dead?1u:0u);
++ /* xf_ok/xf_fail here cover the self-test transfers themselves, which is the
++  * cleanest possible measurement: no userspace, no VFS, one thread. */
++ printf("usbmsc: SELFTEST SUMMARY contiguous=%u/%u scattered=%u/%u dead=%u transports_ok=%llu fail=%llu\n",
++     okA,okA+badA,okB,okB+badB,usbmsc_dead?1u:0u,
++     (unsigned long long)sc.xf_ok,(unsigned long long)sc.xf_fail);
+ }
+ 
+ static void usbmsc_strategy(struct buf *bp) {
+@@ -1380,6 +1409,7 @@
+  if(writep&&!usbmsc_rw){err=EROFS;goto out;}
+  while(bytes) {
+   uint32_t n=bytes>BOT_XFER?BOT_XFER:(uint32_t)bytes;
++  sc.cur_lba=lba;
+   if(writep) {
+    bcopy(data,mem(DATA),n);
+    err=write_blocks(lba,n/512);
