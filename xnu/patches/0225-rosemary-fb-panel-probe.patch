@@ -1,11 +1,11 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -37,6 +37,19 @@
+@@ -37,6 +37,20 @@
  #include "SweetSurface.h"
  
  extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 +extern "C" void sweet_early_disable(void);   /* osfmk/arm64/sweet_early.c */
-+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
 +#if defined(ROSEMARY)
 +/*
@@ -15,43 +15,17 @@
 + */
 +static int sweet_fb_dual;
 +static uint64_t sweet_fb_other = 0x7bd20000ULL;   /* the address boot args do not use */
++static vm_offset_t sweet_fb_other_va;             /* mapped once, reused */
 +#define SWEET_FB_OTHER_STRIDE 4352
 +#endif
  
  #if defined(SWEET)
  #include <IOKit/IOService.h>
-@@ -185,6 +198,70 @@
+@@ -185,6 +199,43 @@
  	}
  	PE_current_console(&video);
  	fPhys = video.v_baseAddr;
 +#if defined(ROSEMARY)
-+	/*
-+	 * Which address is the panel?
-+	 *
-+	 * The boot arguments say 0x9c000000 with a 4320-byte row, and this driver
-+	 * has copied every iOS frame there. The kernel text console also draws
-+	 * there, and that text IS visible on the phone -- so 0x9c000000 reaches the
-+	 * panel. But clearing exactly that memory, six times, with a PoC flush in
-+	 * between, does not remove the text, so something about that picture is
-+	 * still wrong.
-+	 *
-+	 * Rather than replace one assumption with another, this boot can paint a
-+	 * marker at both candidate addresses and report what it sees:
-+	 *
-+	 *   rosemaryfbtest=1        paint a red band at 0x9c000000 and a green band
-+	 *                           at 0x7bd20000 during start(), and log both
-+	 *   rosemaryfbaddr=0x...    use this base address for the GUI surface
-+	 *
-+	 * One boot with the test answers the question: whichever colour appears is
-+	 * the panel, and the other address is the blind buffer.
-+	 */
-+	uint64_t force = 0;
-+	PE_parse_boot_argn("rosemaryfbaddr", &force, sizeof(force));
-+	if (force != 0) {
-+		IOLog("SWEET FB: base address overridden by boot arg: 0x%llx (was 0x%llx)\n",
-+		    (unsigned long long)force, (unsigned long long)fPhys);
-+		fPhys = force;
-+	}
 +	/*
 +	 * Which address is the panel?
 +	 *
@@ -91,7 +65,7 @@
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
  	fRowBytes = (uint32_t)video.v_rowBytes;
-@@ -359,6 +436,8 @@
+@@ -359,6 +410,8 @@
   * with nothing to show, and that becomes visible instead of inferred.
   */
  static uint64_t sweet_fb_present_count;
@@ -100,7 +74,7 @@
  static uint64_t sweet_fb_skipped_total;
  
  void
-@@ -388,6 +467,14 @@
+@@ -388,6 +441,14 @@
  			 * clearing is what makes the clear stick; repeating it a few times
  			 * covers lines that were still in flight.
  			 */
@@ -115,7 +89,7 @@
  			fConsoleClearsLeft = 6;
  			IOLog("SWEET FB: console muted, panel will be cleared %u times\n",
  			    fConsoleClearsLeft);
-@@ -482,6 +569,52 @@
+@@ -482,6 +543,61 @@
  				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
  				    (size_t)w * 4);
  			}
@@ -138,7 +112,16 @@
 +			__asm__ volatile("dsb sy" ::: "memory");
 +#if defined(ROSEMARY)
 +			if (sweet_fb_dual && sweet_fb_other != fPhys) {
-+				vm_offset_t other = ml_io_map(sweet_fb_other, 0x200000);
++				/*
++				 * Map the second panel once. ml_io_map allocates kernel
++				 * address space every time it is called, so mapping per frame
++				 * would exhaust the io_submap after a few thousand frames --
++				 * and this runs on every present.
++				 */
++				if (sweet_fb_other_va == 0) {
++					sweet_fb_other_va = ml_io_map(sweet_fb_other, 0x200000);
++				}
++				vm_offset_t other = sweet_fb_other_va;
 +				if (other != 0) {
 +					for (int32_t y = 0; y < h; y++) {
 +						memcpy((void *)(other + (uint64_t)(dy + y) * SWEET_FB_OTHER_STRIDE +
@@ -168,24 +151,3 @@
  		}
  		s->release();
  	}
-@@ -504,6 +637,20 @@
- 		IOLog("SWEET FB: panel cleared, %u left, word0=%08x\n",
- 		    fConsoleClearsLeft, *(volatile uint32_t *)fPixels);
- 	}
-+#if defined(ROSEMARY)
-+	if (sweet_fbtest && sweet_fbtest_left > 0) {
-+		sweet_fbtest_left--;
-+		sweet_fbtest_paint();
-+		if ((sweet_fbtest_left % 120) == 0) {
-+			/* Read the first pixel of each candidate back, so the log says
-+			 * whether the writes landed even if the screen lies. */
-+			volatile uint32_t *a = (volatile uint32_t *)ml_io_map(0x9c000000ULL, 0x200000);
-+			volatile uint32_t *b = (volatile uint32_t *)ml_io_map(0x7bd20000ULL, 0x200000);
-+			IOLog("SWEET FB: fbtest painted, %u frames left, 9c=%08x 7bd2=%08x\n",
-+			    sweet_fbtest_left, a ? a[0] : 0xdeadbeef, b ? b[0] : 0xdeadbeef);
-+		}
-+	}
-+#endif
- 	sweet_fb_present_count++;
- 	sweet_fb_skipped_total += layers_skipped;
- 	if ((sweet_fb_present_count % 500) == 0) {
