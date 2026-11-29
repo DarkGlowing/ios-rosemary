@@ -1,0 +1,54 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,6 +37,7 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++extern "C" void sweet_early_disable(void);   /* osfmk/arm64/sweet_early.c */
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -188,6 +189,27 @@
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
++#if defined(ROSEMARY)
++	/*
++	 * Use the panel this phone has, not the one the boot arguments describe.
++	 *
++	 * The shim is built by shim/build.sh, whose CFLAGS do not define ROSEMARY,
++	 * so board.h gave it the SWEET constants: it passed Video.v_baseAddr =
++	 * 0x9c000000 with a 4320-byte row. The real MT6785 panel lives at
++	 * 0x7bd20000 with a 4352-byte row -- 1088 pixels of stride, not 1080.
++	 *
++	 * That single mismatch explains the whole "the console text never goes
++	 * away and the GUI never appears" story: the kernel text console draws
++	 * through sweet_early to 0x7bd20000 and was visible, while this driver
++	 * copied 18,000 iOS frames per boot into 0x9c000000, which nothing scans
++	 * out. Rendering was never broken; it was pointed at the wrong memory.
++	 */
++	fPhys = 0x7bd20000ULL;
++	fRowBytes = 4352;
++	IOLog("SWEET FB: ROSEMARY panel forced to 0x%llx stride %u (boot args said 0x%llx/%u)\n",
++	    (unsigned long long)fPhys, fRowBytes,
++	    (unsigned long long)video.v_baseAddr, (unsigned)video.v_rowBytes);
++#endif
+ 	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+@@ -388,6 +410,15 @@
+ 			 * clearing is what makes the clear stick; repeating it a few times
+ 			 * covers lines that were still in flight.
+ 			 */
++			/*
++			 * The text on screen does not come from the video console at all.
++			 * kprintf reaches _cnputc, which on ROSEMARY routes to the early
++			 * framebuffer console in sweet_early.c -- a separate drawing path
++			 * at a separate address that neither the mute flag nor the video
++			 * console knows about. That is why every previous attempt to mute
++			 * or clear left the text exactly where it was.
++			 */
++			sweet_early_disable();
+ 			fConsoleClearsLeft = 6;
+ 			IOLog("SWEET FB: console muted, panel will be cleared %u times\n",
+ 			    fConsoleClearsLeft);
