@@ -25,10 +25,6 @@ concurrency:
   group: xnu-${{ github.ref }}
   cancel-in-progress: true
 
-# Needed only by the release step below, which republishes the kernel asset.
-permissions:
-  contents: write
-
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
@@ -123,18 +119,6 @@ jobs:
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
 
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: xnu-kernel
-          path: out/
-          if-no-files-found: warn
-
-      # An actions artifact can only be downloaded with a token. A release asset
-      # can be fetched by anyone, which lets the kernel be packed into a boot
-      # image from a machine that has no credentials -- one download URL that
-      # always points at the newest build.
-
       # dxb applies the series one file at a time and carries on when one does
       # not fit, printing "Skipping patch" into a log that needs a token to
       # read. That is how a patch can be committed, build green, and still be
@@ -155,21 +139,10 @@ jobs:
             ls -l out/patched-usbmsc.tgz
           } 2>&1 | tee out/patch-check.txt
 
-      - name: Publish kernel to the ci-kernel release
+      - uses: actions/upload-artifact@v4
         if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG=ci-kernel
-          gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --title "CI kernels" \
-              --notes "Rolling build of kernel.development.rosemary; overwritten by every run." >/dev/null
-          if [ -f out/kernel.development.rosemary ]; then
-            gh release upload "$TAG" out/kernel.development.rosemary out/SHA256SUMS --clobber || true
-            gh release upload "$TAG" out/patch-check.txt out/patched-usbmsc.tgz --clobber || true
-            gh release view "$TAG" --json assets \
-              --jq '.assets[] | "\(.name) \(.size) bytes"'
-          else
-            echo "no kernel in out/, nothing to publish"
-          fi
+        with:
+          name: xnu-kernel
+          path: out/
+          if-no-files-found: warn
 
