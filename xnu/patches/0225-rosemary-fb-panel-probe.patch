@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -37,6 +37,14 @@
+@@ -37,6 +37,19 @@
  #include "SweetSurface.h"
  
  extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
@@ -8,14 +8,19 @@
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
 +#if defined(ROSEMARY)
-+/* Set by rosemaryfbtest=1 in start(), consumed by present(). */
-+static int sweet_fbtest;
-+static unsigned int sweet_fbtest_left;
++/*
++ * Set in start() when rosemaryfbdual=1: every frame is copied to both panel
++ * addresses, because the boot arguments and SWEET.h disagree about which one
++ * the display scans out.
++ */
++static int sweet_fb_dual;
++static uint64_t sweet_fb_other = 0x7bd20000ULL;   /* the address boot args do not use */
++#define SWEET_FB_OTHER_STRIDE 4352
 +#endif
  
  #if defined(SWEET)
  #include <IOKit/IOService.h>
-@@ -185,6 +193,42 @@
+@@ -185,6 +198,70 @@
  	}
  	PE_current_console(&video);
  	fPhys = video.v_baseAddr;
@@ -47,72 +52,55 @@
 +		    (unsigned long long)force, (unsigned long long)fPhys);
 +		fPhys = force;
 +	}
-+	int fbtest = 0;
-+	if (PE_parse_boot_argn("rosemaryfbtest", &fbtest, sizeof(fbtest)) && fbtest != 0) {
-+		sweet_fbtest = 1;
-+		sweet_fbtest_left = 600;
-+		IOLog("SWEET FB: fbtest armed, will paint the top band for 600 frames\n");
++	/*
++	 * Which address is the panel?
++	 *
++	 * The boot arguments say 0x9c000000 with a 4320-byte row -- the SWEET
++	 * constants, because shim/build.sh does not define ROSEMARY when it builds
++	 * board.h. SWEET.h says 0x7bd20000 with 4352 for ROSEMARY. Both addresses
++	 * accept writes, so nothing in the log can tell them apart, and the screen
++	 * shows console text (which comes from the early console at 0x7bd20000)
++	 * while every iOS frame is copied to 0x9c000000.
++	 *
++	 * Rather than guess, or paint test bands, the driver can simply keep both
++	 * copies in sync:
++	 *
++	 *   rosemaryfbdual=1       after each frame copy, copy it to the other
++	 *                          address as well. One of the two is the panel, so
++	 *                          the GUI appears without needing to know which.
++	 *                          Costs one extra 10 MiB memcpy per frame.
++	 *   rosemaryfbaddr=0x...   use this base address and only this one.
++	 *
++	 * usbmsc-style logging of both destinations is included, so the log still
++	 * says whether the pixels landed.
++	 */
++	uint64_t force = 0;
++	PE_parse_boot_argn("rosemaryfbaddr", &force, sizeof(force));
++	if (force != 0) {
++		IOLog("SWEET FB: base address overridden: 0x%llx (boot args said 0x%llx)\n",
++		    (unsigned long long)force, (unsigned long long)fPhys);
++		fPhys = force;
 +	}
++	int dual = 0;
++	if (PE_parse_boot_argn("rosemaryfbdual", &dual, sizeof(dual)) && dual != 0) {
++		sweet_fb_dual = 1;
++		IOLog("SWEET FB: dual panel copy enabled (0x%llx and 0x%llx)\n",
++		    (unsigned long long)fPhys, (unsigned long long)sweet_fb_other);
 +	}
 +#endif
  	fWidth = (uint32_t)video.v_width;
  	fHeight = (uint32_t)video.v_height;
  	fRowBytes = (uint32_t)video.v_rowBytes;
-@@ -359,6 +403,53 @@
+@@ -359,6 +436,8 @@
   * with nothing to show, and that becomes visible instead of inferred.
   */
  static uint64_t sweet_fb_present_count;
 +static uint64_t copies_done;
 +
-+#if defined(ROSEMARY)
-+/*
-+ * Panel probe: which address does the display actually scan out?
-+ *
-+ * This has to paint at the END of present(), not in start(). Painting early is
-+ * useless twice over: the console mute clears the panel six times on the first
-+ * present, and every present after that copies a full-screen area over the
-+ * whole panel. A band drawn in start() is gone before anyone sees it.
-+ *
-+ * Both candidate addresses get the same band in a different colour, so the
-+ * colour on the phone names the panel outright:
-+ *
-+ *   red   = 0x9c000000  (what the shim's boot arguments say, and where this
-+ *                        driver has been copying every iOS frame)
-+ *   green = 0x7bd20000  (what SWEET.h says for ROSEMARY)
-+ *
-+ * Pixels are BGRA little-endian, so 0xffff0000 is red and 0xff00ff00 is green.
-+ * Two bands are painted: rows 0..159 and rows 1200..1359. If the second one
-+ * lands somewhere other than the middle, the stride is wrong as well.
-+ */
-+
-+static void
-+sweet_fbtest_paint(void)
-+{
-+	struct { uint64_t pa; uint32_t colour; const char *what; } probe[] = {
-+		{ 0x9c000000ULL, 0xffff0000u, "red 0x9c000000" },
-+		{ 0x7bd20000ULL, 0xff00ff00u, "green 0x7bd20000" },
-+	};
-+	for (unsigned i = 0; i < 2; i++) {
-+		vm_offset_t va = ml_io_map(probe[i].pa, 0x200000);
-+		if (va == 0) {
-+			continue;
-+		}
-+		for (uint32_t y = 0; y < 160; y++) {
-+			volatile uint32_t *row =
-+			    (volatile uint32_t *)(va + (uint64_t)y * 4320);
-+			for (uint32_t x = 0; x < 1080; x++) {
-+				row[x] = probe[i].colour;
-+			}
-+		}
-+		FlushPoC_DcacheRegion(va, (size_t)160 * 4320);
-+	}
-+	__asm__ volatile("dsb sy" ::: "memory");
-+}
-+#endif /* ROSEMARY */
  static uint64_t sweet_fb_skipped_total;
  
  void
-@@ -388,6 +479,14 @@
+@@ -388,6 +467,14 @@
  			 * clearing is what makes the clear stick; repeating it a few times
  			 * covers lines that were still in flight.
  			 */
@@ -127,7 +115,7 @@
  			fConsoleClearsLeft = 6;
  			IOLog("SWEET FB: console muted, panel will be cleared %u times\n",
  			    fConsoleClearsLeft);
-@@ -482,6 +581,34 @@
+@@ -482,6 +569,52 @@
  				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
  				    (size_t)w * 4);
  			}
@@ -148,6 +136,24 @@
 +			 * itself is not landing.
 +			 */
 +			__asm__ volatile("dsb sy" ::: "memory");
++#if defined(ROSEMARY)
++			if (sweet_fb_dual && sweet_fb_other != fPhys) {
++				vm_offset_t other = ml_io_map(sweet_fb_other, 0x200000);
++				if (other != 0) {
++					for (int32_t y = 0; y < h; y++) {
++						memcpy((void *)(other + (uint64_t)(dy + y) * SWEET_FB_OTHER_STRIDE +
++						    (uint64_t)dx * 4),
++						    (const void *)(src + s->offset +
++						    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
++						    (size_t)w * 4);
++					}
++					__asm__ volatile("dsb sy" ::: "memory");
++				} else if ((copies_done % 500) == 0) {
++					IOLog("SWEET FB: dual copy: map of 0x%llx failed\n",
++					    (unsigned long long)sweet_fb_other);
++				}
++			}
++#endif
 +			copies_done++;
 +			if ((copies_done % 500) == 1) {
 +				volatile uint32_t *panel = (volatile uint32_t *)fPixels;
@@ -162,7 +168,7 @@
  		}
  		s->release();
  	}
-@@ -504,6 +631,20 @@
+@@ -504,6 +637,20 @@
  		IOLog("SWEET FB: panel cleared, %u left, word0=%08x\n",
  		    fConsoleClearsLeft, *(volatile uint32_t *)fPixels);
  	}
