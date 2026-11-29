@@ -1,0 +1,87 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -32,17 +32,18 @@
+  * also mean a lost one costs a quarter of the work to redo.
+  */
+ /*
+- * Bytes per BOT data transfer.
++ * Bytes per BOT data transfer: one high-speed packet.
+  *
+- * 16 KiB is what produced the boot's first error, 512 bytes short of the end
+- * of a single read (k84). This stick sits behind an Innostor bridge on a USB-C
+- * OTG cable, and a transaction error at the end of a long burst is what a
+- * marginal link looks like: the packet stream is interrupted often enough that
+- * one packet eventually does not survive. 4 KiB quarters the length of each
+- * uninterrupted burst for a small loss in throughput that the boot does not
+- * notice, and it keeps HFS cluster reads inside one BOT transfer.
++ * The failure follows the burst length. With 16 KiB the transaction error
++ * landed 512 bytes from the end of the transfer (k83); with 4 KiB the very
++ * next read failed at once, remaining = the whole 4096 (k84). An Innostor
++ * bridge on a USB-C OTG cable is dropping a packet somewhere inside a long
++ * burst, and the only variable the driver controls is how long that burst is.
++ * One 512-byte packet per TRB is the shortest burst USB allows on this link:
++ * a packet either arrives or is retried by the host controller, and no burst
++ * spans more than a single packet.
+  */
+-#define BOT_XFER 0x1000u
++#define BOT_XFER 0x200u
+ #define CMD 0x0000u
+ #define EVT 0x1000u
+ #define ERST 0x2000u
+@@ -346,6 +347,14 @@
+ static int power_up(void) {
+  return power_up_gap(150000);
+ }
++
++/*
++ * A VBUS cycle from recovery is not the boot's VBUS cycle: the stick has just
++ * been through a failed transfer, and its bridge pulls VBUS down slowly. k78
++ * and k79 both ended with PORTSC 000002a0 (CCS=0) after HCRST, and 000002b0
++ * after a VBUS cycle -- the scan had simply given up too early. Recovery
++ * uses a 700 ms gap and the scan below waits for CCS instead of sampling.
++ */
+ static void init_ring(struct usb_ring *r,uint32_t off) {
+  r->off=off;r->index=0;r->cycle=1;bzero(mem(off),NT*16);
+  /* All entries initially unowned (cycle=0). Link published at wrap. */
+@@ -609,6 +618,14 @@
+  uint32_t dci=in?sc.in:sc.out,e[4];
+  if(in)sync_dma(off,size);else clean(off,size);
+  /*
++  * Let the link drain between packets. Back-to-back TRBs on this controller
++  * leave the previous packet's handshake in flight, and the transaction error
++  * that has ended every boot since k77 is a handshake that did not complete.
++  * 40 us is one frame at full speed -- invisible at boot, three orders of
++  * magnitude cheaper than the eight-second stall it replaces.
++  */
++ udelay(40);
++ /*
+   * Normal TRB: type 1 (bits 10-15), ISP (bit 5) and -- the part that was
+   * missing -- IOC (bit 16).
+   *
+@@ -970,6 +987,26 @@
+     * commands work, and they are exactly what a halted endpoint needs.
+     */
+    sc.transport_error=false;
++   /*
++    * Reset Endpoint is the textbook repair, and on this controller it is
++    * refused once a transaction error has halted a bulk pipe:
++    *
++    *   k83: reset endpoint dci=1 cc=0     (EP0, quiet at the time)
++    *   k84: reset endpoint dci=3 cc=19    (the pipe that actually halted)
++    *        reset endpoint dci=4 cc=19
++    *
++    * cc=19 is Context State Error, while the same DIAG line reads ep3=2,
++    * which is Halted -- the one state the command is defined for. Two
++    * candidate explanations fit, and the log cannot separate them: either the
++    * device context we read back is stale, or the controller refuses endpoint
++    * commands for a slot it considers torn down. Either way the driver cannot
++    * repair it from here, so one attempt is made and the caller is told the
++    * truth instead of three more timeouts per I/O.
++    */
++   if(attempt>=1) {
++    printf("usbmsc: endpoints will not reset, stopping here\n");
++    break;
++   }
+    printf("usbmsc: transport retry %u, resetting the halted endpoints\n",attempt+1);
+    if(sc.in){init_ring(&sc.bin,BIN);(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
+    if(sc.out){init_ring(&sc.bout,BOUT);(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
