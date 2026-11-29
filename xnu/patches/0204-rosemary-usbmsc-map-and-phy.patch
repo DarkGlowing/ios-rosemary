@@ -1,0 +1,149 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -171,6 +171,9 @@
+ }
+ 
+ /* GPIO bit-bang helpers from the proven shim are inserted below. */
++static uint64_t rd64(vm_offset_t b, uint32_t o) {
++ return (uint64_t)rd(b,o)|((uint64_t)rd(b,o+4)<<32);
++}
+ static uint32_t gpio_rd(uintptr_t p) { return rd((vm_offset_t)p,0); }
+ static void gpio_wr(uintptr_t p,uint32_t v) { wr((vm_offset_t)p,0,v); }
+ #define BB_SCL	28u
+@@ -536,11 +539,38 @@
+   * host mode.
+   */
+  uint32_t gctl=rd(sc.usb,0xc110),prtcap=(gctl>>12)&3u;
++ /*
++  * These writes have never executed. GCTL is at 0xc110 and the mapping was
++  * 0x4000 bytes, so both the read and the write missed the register entirely:
++  * prtcap always read 0, the branch was always taken, and the writes went to
++  * an address outside the controller. The port worked only because the
++  * bootloader had already selected host mode.
++  */
+  if(prtcap!=1u) {
+   wr(sc.usb,0xc110,(gctl&~(3u<<12))|(1u<<12));
+   wr(sc.usb,0xc704,rd(sc.usb,0xc704)|1u);udelay(20000);
+   wr(sc.usb,0xc704,rd(sc.usb,0xc704)&~1u);udelay(20000);
+  }
++ /*
++  * The USB2 PHY configuration of the DWC3 wrapper, which has also never been
++  * touched: bit 31 PHYSoftRst would hold the PHY in reset, and bit 6 SUSPHY
++  * parks it in suspend between packets. A suspended USB2 PHY is the textbook
++  * cause of a transaction that does not complete -- cc=4 on a device that is
++  * otherwise enumerated and enumerated on a live port, which is what every
++  * log since k77 shows. Linux clears both before starting the controller.
++  */
++ uint32_t phycfg=rd(sc.usb,0xc200);
++ phycfg&=~(1u<<31);          /* PHYSoftRst = 0 */
++ phycfg&=~(1u<<6);           /* SUSPHY     = 0: no auto-suspend */
++ wr(sc.usb,0xc200,phycfg);udelay(1000);
++ /*
++  * GCTL.CoreSoftReset must be clear before the controller is started;
++  * GCTL.DsblSusp is set so the link does not drop into suspend on its own.
++  */
++ gctl=rd(sc.usb,0xc110);
++ gctl&=~(1u<<10);            /* CoreSoftReset */
++ gctl|= (1u<<8);             /* DsblSusp */
++ wr(sc.usb,0xc110,gctl);udelay(1000);
+  printf("usbmsc: gctl=%08x prtcap=%u -> %08x\n",
+    gctl,prtcap,rd(sc.usb,0xc110));
+  uint32_t cap=rd(sc.usb,0),hcs=rd(sc.usb,4),hcc=rd(sc.usb,0x10);
+@@ -578,6 +608,20 @@
+  wr64(sc.op,0x18,phys(CMD)|1);wr64(sc.op,0x30,phys(DCBAA));wr(sc.op,0x38,sc.maxslots);
+  wr(sc.rt,0,2);wr(sc.rt,4,0);wr(sc.rt,8,1);
+  wr64(sc.rt,0x10,phys(ERST));wr64(sc.rt,0x18,phys(EVT));wr(sc.op,0,1);
++ /*
++  * Read every programmed register back. CRCR has been printing as
++  * 0000000000000008 in every log -- bit 3 is CRR, "command ring running", and
++  * the address field reads zero, which cannot be true for a ring that answers
++  * Enable Slot. Either the write does not land or the field is not where it is
++  * read from; the readback below distinguishes those two the moment it exists.
++  */
++ printf("usbmsc: REGS cmd=%08x sts=%08x crcr=%llx (want %llx) dcbaap=%llx (want %llx) config=%08x erstsz=%u erstba=%llx (want %llx) erdp=%llx\n",
++     rd(sc.op,0),rd(sc.op,4),
++     (unsigned long long)rd64(sc.op,0x18),(unsigned long long)(phys(CMD)|1),
++     (unsigned long long)rd64(sc.op,0x30),(unsigned long long)phys(DCBAA),
++     rd(sc.op,0x38),rd(sc.rt,8),
++     (unsigned long long)rd64(sc.rt,0x10),(unsigned long long)phys(ERST),
++     (unsigned long long)rd64(sc.rt,0x18));
+  if(bits(sc.op,4,1,0,100000))return ETIMEDOUT;
+  for(uint32_t i=0;i<ports;i++) {
+   uint32_t o=0x400+i*16;
+@@ -694,12 +738,35 @@
+  return 0;
+ }
+ 
++/*
++ * Who is answering on this address range, and in what state.
++ *
++ * GSNPSID is the Synopsys ID register: 0x5533xxxx for a DWC3 controller, and 0
++ * if the mapping does not reach it. That single number settles whether the
++ * register window is right, which no previous log could tell -- they all read
++ * zeros and the zeros were blamed on the wrong offsets.
++ *
++ * The rest are the settings a link-level failure depends on: GCTL (and its
++ * PrtCapDir field, which is how host mode is forced), GSTS, the two USB2 PHY
++ * configuration words, DCTL and DEVTEN.
++ */
++static void usbmsc_phy_dump(const char *why) {
++ uint32_t id=rd(sc.usb,0xc120);
++ printf("usbmsc: DWC3 %s gsnpsid=%08x%s guid=%08x gctl=%08x[prtcapdir=%u] gsts=%08x\n",
++     why,id,(id&0xffff0000u)==0x55330000u?"":" (NOT a DWC3 id -- register window wrong)",
++     rd(sc.usb,0xc128),rd(sc.usb,0xc110),(rd(sc.usb,0xc110)>>12)&3u,rd(sc.usb,0xc118));
++ printf("usbmsc: DWC3 %s phycfg0=%08x phycfg1=%08x dctl=%08x devten=%08x\n",
++     why,rd(sc.usb,0xc200),rd(sc.usb,0xc204),rd(sc.usb,0xc700),rd(sc.usb,0xc708));
++}
++
+ static void usbmsc_diag_dump(const char *why);
+ 
+ static int enumerate(void) {
+  printf("usbmsc: enumerate start\n");
++ usbmsc_phy_dump("before reset");
+  int err=start_controller();if(err)return err;
+  printf("usbmsc: controller ready\n");
++ usbmsc_phy_dump("after reset");
+  err=usbmsc_attach();
+  if(!err)usbmsc_diag_dump("after attach");
+  return err;
+@@ -840,7 +907,8 @@
+      why,ps,(ps&1u)?" CCS":" no-CCS",(ps&2u)?" PED":" no-PED",
+      usbmsc_pls_name((ps>>5)&15u),usbmsc_speed_name((ps>>10)&15u));
+  usbmsc_usbsts_dump(usbsts);
+- printf(" crcr=%08x cmd=%u slot=%u\n",rd(sc.op,0x18),rd(sc.op,0x1c-0x14),sc.slot);
++ printf(" crcr=%llx usbcmd=%u slot=%u\n",
++     (unsigned long long)rd64(sc.op,0x18),rd(sc.op,0),sc.slot);
+  printf("usbmsc: DIAG %s slot=%s ep0=%s ep%u=%s ep%u=%s\n",
+      why,
+      slot_state==3?"Configured":(slot_state==1?"Default":
+@@ -1478,8 +1546,28 @@
+  printf("usbmsc: root lock acquired\n");
+  if(sc.ready){*dev=sc.dev;lck_mtx_unlock(&usbmsc_lock);return 0;}
+  if(sc.pool){err=ENXIO;goto out;}
+- sc.usb=ml_io_map(0x11200000,0x4000);sc.ippc=sc.usb?sc.usb+0x3e00:0;
+- sc.phy=ml_io_map(0x11e40000,0x1000);sc.infra=ml_io_map(0x10001000,0x1000);
++ /*
++  * Map the registers the size the device tree gives them.
++  *
++  * The usb node of this phone's own DTB is
++  *
++  *   reg = <0x11200000 0x10000>, <0x11203e00 0x100>, <0x11e40000 0x10000>
++  *
++  * -- the controller block is 64 KiB, and the PHY block is 64 KiB. This code
++  * mapped 0x4000 and 0x1000, so every DWC3 wrapper register the driver has
++  * been programming sat outside the mapping: GCTL at 0xc110, GUSB2PHYCFG at
++  * 0xc200, DCTL at 0xc700. Reads returned 0 -- which is exactly the
++  * "gctl=00000000 prtcap=0" line in every log from k47 to k85 -- and writes
++  * went to an address with nothing to do with the controller. Forcing host
++  * mode through GCTL.PrtCapDir therefore never happened once; the port only
++  * ever worked because the bootloader left it in host mode, and the driver
++  * supplied the appearance of doing something about it.
++  *
++  * Mapping the real sizes is what makes the PHY and DWC3 registers readable at
++  * all, and a link-level error is exactly what those registers describe.
++  */
++ sc.usb=ml_io_map(0x11200000,0x10000);sc.ippc=sc.usb?sc.usb+0x3e00:0;
++ sc.phy=ml_io_map(0x11e40000,0x10000);sc.infra=ml_io_map(0x10001000,0x1000);
+  sc.gpio=ml_io_map(0x10005000,0x1000);
+  if(!sc.usb||!sc.ippc||!sc.phy||!sc.infra||!sc.gpio){err=ENOMEM;goto out;}
+  printf("usbmsc: mmio mapped\n");
