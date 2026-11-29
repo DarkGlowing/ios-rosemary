@@ -1,0 +1,116 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -31,7 +31,18 @@
+  * starting; 16 KiB transfers have not shown the same failure. Smaller TRBs
+  * also mean a lost one costs a quarter of the work to redo.
+  */
+-#define BOT_XFER 0x4000u
++/*
++ * Bytes per BOT data transfer.
++ *
++ * 16 KiB is what produced the boot's first error, 512 bytes short of the end
++ * of a single read (k84). This stick sits behind an Innostor bridge on a USB-C
++ * OTG cable, and a transaction error at the end of a long burst is what a
++ * marginal link looks like: the packet stream is interrupted often enough that
++ * one packet eventually does not survive. 4 KiB quarters the length of each
++ * uninterrupted burst for a small loss in throughput that the boot does not
++ * notice, and it keeps HFS cluster reads inside one BOT transfer.
++ */
++#define BOT_XFER 0x1000u
+ #define CMD 0x0000u
+ #define EVT 0x1000u
+ #define ERST 0x2000u
+@@ -791,40 +802,6 @@
+  * the device on EP0 and reconfigures the endpoints, and it never writes to
+  * PORTSC.
+  */
+-/*
+- * Bring the command ring back to life.
+- *
+- * k81 finally showed what completion code 4 on the COMMAND ring means. CRCR
+- * read back 0000000000000008 at boot and at the failure alike, and bit 3 of
+- * CRCR is CA, Command Abort. Once CA is latched the ring executes nothing,
+- * which is why every command after the first transaction error answered cc=4
+- * -- Disable Slot, Reset Endpoint and Set TR Dequeue equally -- while PORTSC
+- * still read CCS=1 PED=1 U0 and the device stayed enumerated. 0193 (port),
+- * 0195 (endpoints) and 0196 (slot) were all repairing states above a ring that
+- * had stopped moving.
+- *
+- * The spec's sequence (5.4.5) is: set CA to abort, set CS to stop, then write
+- * the ring address with RCS=1 to start it again at its first TRB. Everything
+- * queued is discarded, so the caller rebuilds the rings and re-issues.
+- */
+-static int usbmsc_cmd_ring_reset(void) {
+- uint64_t crcr=phys(CMD)|1u;
+- wr64(sc.op,0x18,crcr|(1u<<2));                 /* CA: abort */
+- for(uint32_t t=0;t<50;t++) {
+-  if(!(rd(sc.op,0x18)&(1u<<2)))break;
+-  udelay(1000);
+- }
+- wr64(sc.op,0x18,crcr|(1u<<4));                 /* CS: stop */
+- for(uint32_t t=0;t<50;t++) {
+-  if(!(rd(sc.op,0x18)&(1u<<4)))break;
+-  udelay(1000);
+- }
+- wr64(sc.op,0x18,crcr);                         /* RCS: run from the start */
+- udelay(1000);
+- init_ring(&sc.cmd,CMD);
+- return 0;
+-}
+-
+ static int usbmsc_reattach(void) {
+  (void)command(10,0,sc.slot<<24,NULL);          /* Disable Slot, best effort */
+  udelay(5000);
+@@ -855,8 +832,6 @@
+  }
+  usbmsc_recover_attempts++;
+  usbmsc_in_recovering = true;
+- /* Whatever happens below, the command ring has to run first. */
+- (void)usbmsc_cmd_ring_reset();
+  sc.failed=false;                 /* bot() and control() refuse while set */
+  sc.tag=0;                        /* BOT tags restart from a known point */
+ 
+@@ -978,22 +953,29 @@
+   if(sc.failed)return err;
+   if(sc.transport_error) {
+    /*
+-    * A transport failure leaves the actioning endpoint halted, and the repair
+-    * the spec prescribes (Reset Endpoint, then Set TR Dequeue) needs a working
+-    * command ring -- so revive the ring first, then the endpoints, then run
+-    * the same command again. Nothing was committed to the medium, so a retry
+-    * is always safe here.
++    * Only the endpoint that halted is repaired, and the COMMAND ring is left
++    * alone.
++    *
++    * k84 showed what touching it costs. The first error of the boot was a
++    * transaction error in the middle of a 16 KiB read (512 bytes still
++    * outstanding), which halted EP3 and nothing else: slotstate=3, ep0=1,
++    * ep4=1. Rewriting CRCR and re-initialising the command ring from index 0
++    * then made the controller answer cc=24 (Command Ring Stopped) to Reset
++    * Endpoint, cc=5 to the next bulk TRB, and left ep0=3 (Stopped) and ep4=4
++    * (Error). The producer index of the command ring is not ours to reset --
++    * the controller keeps its own consumer position, so writing TRB 0 while
++    * it is at TRB 5 hands it stale entries.
++    *
++    * Reset Endpoint on DCI 1 came back cc=0 in that same log: endpoint
++    * commands work, and they are exactly what a halted endpoint needs.
+     */
+    sc.transport_error=false;
+-   printf("usbmsc: transport retry %u, reviving the command ring\n",attempt+1);
+-   (void)usbmsc_cmd_ring_reset();
+-   init_ring(&sc.ep0,EP0);init_ring(&sc.bin,BIN);init_ring(&sc.bout,BOUT);
+-   sc.tag=0;
+-   if(usbmsc_reset_endpoint(1)==0) {
+-    (void)usbmsc_set_dequeue(1,EP0);
+-    if(sc.in){init_ring(&sc.bin,BIN);(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
+-    if(sc.out){init_ring(&sc.bout,BOUT);(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
+-   }
++   printf("usbmsc: transport retry %u, resetting the halted endpoints\n",attempt+1);
++   if(sc.in){init_ring(&sc.bin,BIN);(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
++   if(sc.out){init_ring(&sc.bout,BOUT);(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
++   /* An xHCI halt usually mirrors a device-side stall; clear it there too. */
++   (void)control(0x02,1,0,sc.in,0);
++   (void)control(0x02,1,0,sc.out,0);
+    udelay(20000);
+    continue;
+   }
