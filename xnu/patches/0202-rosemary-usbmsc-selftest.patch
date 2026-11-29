@@ -1,0 +1,234 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -372,6 +372,92 @@
+  if(++r->index==NT-1){r->index=0;r->cycle^=1;}
+  return phys(off);
+ }
++/*
++ * Names for the numbers the controller reports.
++ *
++ * Every recovery attempt since k77 was diagnosed from "cc=4" and "cc=5" in a
++ * log, and one of those numbers turned out to mean Stop Endpoint was being sent
++ * where Reset Endpoint was intended (0201). A driver that is the only source of
++ * information about itself should not make its reader carry a copy of the xHCI
++ * completion code table, so the log spells them out.
++ */
++static const char *usbmsc_cc_name(uint32_t cc) {
++ switch(cc) {
++  case 1:  return "Success";
++  case 2:  return "Data Buffer Error";
++  case 3:  return "Babble Detected";
++  case 4:  return "Transaction Error";
++  case 5:  return "TRB Error";
++  case 6:  return "Stall";
++  case 7:  return "Resource Error";
++  case 8:  return "Bandwidth Error";
++  case 9:  return "No Slots Available";
++  case 10: return "Invalid Stream ID";
++  case 11: return "Slot Not Enabled";
++  case 12: return "Endpoint Not Enabled";
++  case 13: return "Short Packet";
++  case 14: return "Ring Underrun";
++  case 15: return "Ring Overrun";
++  case 17: return "Parameter Error";
++  case 19: return "Context State Error";
++  case 20: return "No Ping Response";
++  case 21: return "Event Ring Full";
++  case 22: return "Incompatible Device";
++  case 23: return "Missed Service Error";
++  case 24: return "Command Ring Stopped";
++  case 25: return "Command Aborted";
++  case 26: return "Stopped";
++  case 27: return "Stopped, Length Invalid";
++  case 28: return "Max Exit Latency Too Large";
++  case 29: return "Isoch Buffer Overrun";
++  case 31: return "Vendor Defined Error";
++  default: return "Unknown";
++ }
++}
++static const char *usbmsc_pls_name(uint32_t pls) {
++ switch(pls) {
++  case 0:  return "U0";
++  case 1:  return "U1";
++  case 2:  return "U2";
++  case 3:  return "U3-Suspended";
++  case 4:  return "Disabled";
++  case 5:  return "RxDetect";
++  case 6:  return "Inactive";
++  case 7:  return "Polling";
++  case 8:  return "Recovery";
++  case 9:  return "HotReset";
++  case 10: return "Compliance";
++  case 11: return "Test";
++  case 15: return "Resume";
++  default: return "Unknown";
++ }
++}
++static const char *usbmsc_ep_state_name(uint32_t s) {
++ switch(s) {
++  case 0:  return "Disabled";
++  case 1:  return "Running";
++  case 2:  return "Halted";
++  case 3:  return "Stopped";
++  case 4:  return "Error";
++  default: return "Unknown";
++ }
++}
++static const char *usbmsc_speed_name(uint32_t s) {
++ switch(s) {
++  case 1: return "Full";
++  case 2: return "Low";
++  case 3: return "High";
++  case 4: return "Super";
++  default: return "Unknown";
++ }
++}
++/* USBSTS: only the bits that change the meaning of a failure are named. */
++static void usbmsc_usbsts_dump(uint32_t s) {
++ printf(" usbsts=%08x[%s%s%s%s%s%s]",
++     s, (s&1u)?" HCH":"", (s&4u)?" HSE":"", (s&8u)?" EINT":"",
++     (s&16u)?" PCD":"", (s&(1u<<11))?" HCE":"", (s&(1u<<12))?" CNR":"");
++}
++
+ /* Wait for exact command/transfer pointer. Ignore port-status notifications.
+  * Event entries are not cleared; consumer cycle toggles at end of segment. */
+ static int event(uint32_t type,uint64_t ptr,uint32_t dci,uint32_t result[4]) {
+@@ -410,8 +496,9 @@
+     * TRB it was for, so a mismatch between what we asked and what it answered
+     * is visible instead of inferred.
+     */
+-   printf("usbmsc: completion type=%u dci=%u cc=%u slot=%u ep=%u ev=%08x %08x %08x %08x\n",
+-       type,dci,v[2]>>24,(v[3]>>24)&255u,(v[3]>>16)&31u,v[0],v[1],v[2],v[3]);
++   printf("usbmsc: command failed: %s (cc=%u) dci=%u slot=%u ep=%u ev=%08x %08x %08x %08x\n",
++       usbmsc_cc_name(v[2]>>24), v[2]>>24, dci, (v[3]>>24)&255u, (v[3]>>16)&31u,
++       v[0],v[1],v[2],v[3]);
+    return EIO;
+   }
+   return 0;
+@@ -674,7 +761,7 @@
+  uint64_t trb=push(&sc.cmd,p,0,(sc.slot<<24)|(dci<<16)|(16u<<10));
+  wr(sc.db,0,0);
+  if(event(33,trb,0,e)) {
+-  printf("usbmsc: set dequeue dci=%u cc=%u\n",dci,e[2]>>24);
++  printf("usbmsc: Set TR Dequeue dci=%u -> %s (cc=%u)\n",dci,usbmsc_cc_name(e[2]>>24),e[2]>>24);
+   return EIO;
+  }
+  return 0;
+@@ -710,7 +797,7 @@
+  uint64_t trb=push(&sc.cmd,0,0,(sc.slot<<24)|(dci<<16)|(14u<<10));
+  wr(sc.db,0,0);
+  if(event(33,trb,0,e)) {
+-  printf("usbmsc: reset endpoint dci=%u cc=%u\n",dci,e[2]>>24);
++  printf("usbmsc: Reset Endpoint dci=%u -> %s (cc=%u)\n",dci,usbmsc_cc_name(e[2]>>24),e[2]>>24);
+   return EIO;
+  }
+  return 0;
+@@ -734,14 +821,23 @@
+ static void usbmsc_diag_dump(const char *why) {
+  sync_dma(OUTPUT,1024);
+  uint32_t ps=rd(sc.op,port_reg());
++ uint32_t usbsts=rd(sc.op,4);
+  uint32_t slot_state=(sc.slot&&sc.slot<=sc.maxslots)?(((uint32_t *)mem(OUTPUT))[3]>>27):15u;
+  uint32_t e0=((uint32_t *)mem(OUTPUT+32))[0]&7u;
+- uint32_t ein=sc.in?(((uint32_t *)mem(OUTPUT+sc.in*32))[0]&7u):9u;
+- uint32_t eout=sc.out?(((uint32_t *)mem(OUTPUT+sc.out*32))[0]&7u):9u;
+- printf("usbmsc: DIAG %s portsc=%08x ccs=%u pls=%u spd=%u usbsts=%08x crcr=%08x%08x cmd=%08x slot=%u slotstate=%u ep0=%u ep%u=%u ep%u=%u\n",
+-     why,ps,ps&1u,(ps>>5)&15u,(ps>>10)&15u,rd(sc.op,4),
+-     rd(sc.op,0x1c),rd(sc.op,0x18),rd(sc.op,0x1c-0x14),
+-     sc.slot,slot_state,e0,sc.in,ein,sc.out,eout);
++ uint32_t ein=sc.in?(((uint32_t *)mem(OUTPUT+sc.in*32))[0]&7u):15u;
++ uint32_t eout=sc.out?(((uint32_t *)mem(OUTPUT+sc.out*32))[0]&7u):15u;
++ printf("usbmsc: DIAG %s portsc=%08x[%s%s pls=%s spd=%s]",
++     why,ps,(ps&1u)?" CCS":" no-CCS",(ps&2u)?" PED":" no-PED",
++     usbmsc_pls_name((ps>>5)&15u),usbmsc_speed_name((ps>>10)&15u));
++ usbmsc_usbsts_dump(usbsts);
++ printf(" crcr=%08x cmd=%u slot=%u\n",rd(sc.op,0x18),rd(sc.op,0x1c-0x14),sc.slot);
++ printf("usbmsc: DIAG %s slot=%s ep0=%s ep%u=%s ep%u=%s\n",
++     why,
++     slot_state==3?"Configured":(slot_state==1?"Default":
++        (slot_state==0?"Disabled":(slot_state==2?"Addressed":"Unknown"))),
++     usbmsc_ep_state_name(e0),
++     sc.in,usbmsc_ep_state_name(ein),
++     sc.out,usbmsc_ep_state_name(eout));
+ }
+ 
+ /*
+@@ -1167,6 +1263,8 @@
+      (unsigned long long)sc.sectors,last);
+  return last;
+ }
++static void usbmsc_selftest(void);
++
+ static int probe_disk(void) {
+  uint8_t inquiry[6]={0x12,0,0,0,36,0},cap[10]={0x25};
+  int err=scsi(inquiry,6,36,true);if(err)return err;
+@@ -1179,8 +1277,69 @@
+  printf("usbmsc: capacity=%llu sectors size=%u\n",(unsigned long long)sc.sectors,size);
+  rosemary_usbmsc_stage=RS_STAGE_CAPACITY;
+  if(find_hfs())return ENODEV;
++ usbmsc_selftest();
+  return 0;
+ }
++/*
++ * Measure the transport at boot, in the only currency that matters: how many
++ * transfers in a row survive.
++ *
++ * Every diagnosis so far has been an inference from one failure in the middle
++ * of a boot, and three of those inferences were wrong (the port, the slot, the
++ * command ring). This answers the question directly, before the root is mounted
++ * and before userspace can muddy the picture:
++ *
++ *   phase A  a contiguous run from one place, to see whether the link fails
++ *            after a number of transfers regardless of where they are;
++ *   phase B  one transfer from a spread of places, to see whether the failure
++ *            follows a region of the disk instead.
++ *
++ * Read-only, bounded, and it costs well under a second. Use usbmscprobe=0 to
++ * skip it.
++ */
++static void usbmsc_selftest(void) {
++ uint32_t on=1;
++ PE_parse_boot_argn("usbmscprobe",&on,sizeof(on));
++ if(!on||usbmsc_dead||sc.failed)return;
++
++ uint32_t per=BOT_XFER/512;                       /* blocks per transfer */
++ uint64_t total=sc.sectors-sc.base_lba;
++ uint64_t worst=total>262144?262144:total;        /* stay in the first 128 MiB */
++ if(worst<per*2)return;
++
++ uint32_t okA=0,badA=0,firstA=0xffffffffu;int errA=0;
++ uint64_t lba=sc.base_lba*0; lba=sc.base_lba+2048;  /* past the volume header */
++ for(uint32_t i=0;i<64&&!usbmsc_dead;i++) {
++  int e=read_blocks(lba,per);
++  if(e){ if(!badA){firstA=i;errA=e;} badA++; if(badA>=2)break; }
++  else okA++;
++  lba+=per;
++ }
++
++ uint32_t okB=0,badB=0,firstB=0xffffffffu;int errB=0;
++ uint64_t step=(total>per*32)?(total-2048)/16:0;
++ for(uint32_t i=0;i<16&&step&&!usbmsc_dead;i++) {
++  int e=read_blocks(sc.base_lba+2048+i*step,per);
++  if(e){ if(!badB){firstB=i;errB=e;} badB++; if(badB>=2)break; }
++  else okB++;
++ }
++
++ if(badA)
++  printf("usbmsc: SELFTEST contiguous ok=%u fail=%u first_at=%u lba=%llu errno=%d\n",
++      okA,badA,firstA,
++      (unsigned long long)(sc.base_lba+2048+(uint64_t)firstA*per),errA);
++ else
++  printf("usbmsc: SELFTEST contiguous ok=%u fail=0\n",okA);
++ if(badB)
++  printf("usbmsc: SELFTEST scattered ok=%u fail=%u at=%u lba=%llu errno=%d\n",
++      okB,badB,firstB,
++      (unsigned long long)(sc.base_lba+2048+(uint64_t)firstB*step),errB);
++ else
++  printf("usbmsc: SELFTEST scattered ok=%u fail=0\n",okB);
++ printf("usbmsc: SELFTEST SUMMARY contiguous=%u/%u scattered=%u/%u dead=%u\n",
++     okA,okA+badA,okB,okB+badB,usbmsc_dead?1u:0u);
++}
++
+ static void usbmsc_strategy(struct buf *bp) {
+  uint64_t bytes=buf_count(bp);daddr64_t block=buf_blkno(bp);int err=0;
+ #if defined(ROSEMARY)
