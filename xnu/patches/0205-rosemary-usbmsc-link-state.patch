@@ -1,0 +1,121 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -111,6 +111,7 @@
+   * and remember where and when the last good one was.
+   */
+  uint64_t xf_ok, xf_fail, last_ok_lba, last_ok_at, cur_lba;
++ uint32_t stale_events;
+ } sc;
+ 
+ /*
+@@ -495,7 +496,18 @@
+   uint64_t ep=((uint64_t)v[1]<<32)|v[0];
+   if(type==32 && (((v[3]>>24)&255)!=sc.slot || ((v[3]>>16)&31)!=dci))continue;
+   if((ep&~15ull)!=(ptr&~15ull)) {
+-   if((v[2]>>24)!=1){printf("usbmsc: intermediate cc=%u dci=%u\n",v[2]>>24,dci);return EIO;}
++   /*
++    * An event for a TRB this driver is no longer waiting for: a command that
++    * timed out earlier and completed late, or an event left over from recovery.
++    * Aborting the pending command because of it turned one stale event into a
++    * second failed I/O -- "intermediate cc=4 dci=1" in the k77..k85 logs. It
++    * is counted, printed once with its full contents, and skipped.
++    */
++   if((v[2]>>24)!=1&&sc.stale_events<8) {
++    sc.stale_events++;
++    printf("usbmsc: stale event: %s (cc=%u) dci=%u ev=%08x %08x %08x %08x\n",
++        usbmsc_cc_name(v[2]>>24),v[2]>>24,dci,v[0],v[1],v[2],v[3]);
++   }
+    continue;
+   }
+   for(unsigned i=0;i<4;i++)result[i]=v[i];
+@@ -587,6 +599,17 @@
+  if(!(rd(sc.op,8)&1))return ENOTSUP;
+  bzero((void *)sc.pool,POOL_SIZE);
+  uint32_t hcs2=rd(sc.usb,8),scratch=((hcs2>>27)&31)|((hcs2>>16)&0x3e0);
++ /*
++  * HCSPARAMS2 packs the scratchpad buffer count as two 5-bit halves (hi in
++  * bits 31:27, lo in bits 25:21) and the two are assembled in the opposite
++  * order to the way the spec numbers them. That has never been checked against
++  * a real controller, and a wrong count here is a controller reading garbage
++  * scratchpad pointers on its first command. Both readings are printed; the
++  * raw word settles it.
++  */
++ printf("usbmsc: HCSPARAMS2=%08x scratchpad used=%u swapped=%u (hi=%u lo=%u)\n",
++     hcs2,scratch,((hcs2>>21)&31)|(((hcs2>>27)&31)<<5),
++     (hcs2>>27)&31,(hcs2>>21)&31);
+  snprintf(rosemary_usbmsc_diag,sizeof(rosemary_usbmsc_diag),
+    "usbmsc: cap=%08x hcs=%08x hcc=%08x ports=%u slots=%u",
+    cap,hcs,hcc,ports,hcs&255u);
+@@ -761,6 +784,40 @@
+ 
+ static void usbmsc_diag_dump(const char *why);
+ 
++/*
++ * What the DWC3 itself thinks of the link, asked at the moment it breaks.
++ *
++ * DSTS is the one register that answers the question every patch so far has
++ * argued about instead of measured:
++ *
++ *   bits 2:0  link state -- 0 U0, 1 U1, 2 U2, 3 U3, 4 Disconnected,
++ *             5 RxDetect, 6 Inactive, 7 Polling, 8 Recovery, 9 HotReset
++ *   bits 7:4  device address -- non-zero once Address Device has been accepted,
++ *             and cleared to 0 by the controller on a bus reset
++ *
++ * DALEPENA is the per-endpoint address-enable mask. A USB reset from the device
++ * side clears both of these, and that would explain a transaction error on a
++ * port that still reports CCS=1 PED=1 U0 without any further guessing. If they
++ * stay intact, the device never reset and the fault is in the packet itself.
++ *
++ * GEVNTCOUNT is included because an event ring that silently filled up looks
++ * exactly like a command that was never answered.
++ */
++static void usbmsc_link_dump(const char *why) {
++ uint32_t gsts=rd(sc.usb,0xc118),dsts=rd(sc.usb,0xc70c);
++ uint32_t ls=dsts&7u,addr=(dsts>>4)&15u;
++ static const char *link_name[]={"U0","U1","U2","U3","Disconnected","RxDetect",
++     "Inactive","Polling","Recovery","HotReset"};
++ printf("usbmsc: LINK %s dwc3_gsts=%08x[LNST=%u SOS=%u SS=%u] dsts=%08x[link=%s addr=%u spd=%u]\n",
++     why,gsts,gsts&15u,(gsts>>8)&1u,(gsts>>14)&1u,dsts,
++     ls<10?link_name[ls]:"?",addr,(dsts>>8)&7u);
++ printf("usbmsc: LINK %s dalepena=%08x devten=%08x dcfg=%08x evnt_count=%08x phycfg=%08x gctl=%08x\n",
++     why,rd(sc.usb,0xc720),rd(sc.usb,0xc708),rd(sc.usb,0xc700),
++     rd(sc.usb,0xc40c),rd(sc.usb,0xc200),rd(sc.usb,0xc110));
++}
++
++
++
+ static int enumerate(void) {
+  printf("usbmsc: enumerate start\n");
+  usbmsc_phy_dump("before reset");
+@@ -1108,6 +1165,7 @@
+  printf("usbmsc: BOT transport stopped tag=%u stage=%u%s err=%d bytes=%u done=%u csw=%08x\n",
+      tag,stage,stage==2?(in?" in":" out"):"",err,length,done,le32(csw));
+  usbmsc_diag_dump("transport error");
++ usbmsc_link_dump("transport error");
+  sc.transport_error=true;
+  sc.xf_fail++;
+  {
+@@ -1240,6 +1298,7 @@
+  return EIO;
+ }
+ static int read_blocks(uint64_t lba,uint32_t count) {
++ sc.cur_lba=lba;
+  if(!count||count>DATA_SIZE/512||lba>0xffffffffull||lba>=sc.sectors||count>sc.sectors-lba)return EINVAL;
+  uint8_t c[10]={0x28,0,(uint8_t)(lba>>24),(uint8_t)(lba>>16),(uint8_t)(lba>>8),(uint8_t)lba,0,(uint8_t)(count>>8),(uint8_t)count,0};
+  return scsi(c,10,count*512,true);
+@@ -1248,6 +1307,7 @@
+  * first; bulk(OUT) cleans those lines to the point of coherency before the
+  * host controller reads them. */
+ static int write_blocks(uint64_t lba,uint32_t count) {
++ sc.cur_lba=lba;
+  if(!usbmsc_rw)return EROFS;
+  if(!count||count>DATA_SIZE/512||lba>0xffffffffull||lba>=sc.sectors||count>sc.sectors-lba)return EINVAL;
+  uint8_t c[10]={0x2a,0,(uint8_t)(lba>>24),(uint8_t)(lba>>16),(uint8_t)(lba>>8),(uint8_t)lba,0,(uint8_t)(count>>8),(uint8_t)count,0};
+@@ -1477,7 +1537,6 @@
+  if(writep&&!usbmsc_rw){err=EROFS;goto out;}
+  while(bytes) {
+   uint32_t n=bytes>BOT_XFER?BOT_XFER:(uint32_t)bytes;
+-  sc.cur_lba=lba;
+   if(writep) {
+    bcopy(data,mem(DATA),n);
+    err=write_blocks(lba,n/512);
