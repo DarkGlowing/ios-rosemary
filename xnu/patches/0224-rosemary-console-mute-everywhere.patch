@@ -1,0 +1,93 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -136,6 +136,7 @@
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
++	uint32_t      fConsoleClearsLeft;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+@@ -375,21 +376,21 @@
+ 			 * writes the read-only-late cons_ops_index and panics. */
+ 			sweet_console_muted = 1;
+ 			/*
+-			 * Muting only stops the NEXT writes; whatever the console already
+-			 * drew stays in panel memory forever. That is exactly what a
+-			 * sweetfb_noconsole=1 boot looked like: kernel text on screen that
+-			 * had stopped scrolling, with no way to tell whether iOS was
+-			 * drawing underneath it. Clear the panel once, so the screen shows
+-			 * either the GUI or honest black.
++			 * Muting only stops the NEXT console writes. What the console has
++			 * already drawn stays in panel memory, and clearing it once was not
++			 * enough: k95 cleared the panel and the text came back.
++			 *
++			 * The reason is aliasing. The console driver maps the same physical
++			 * framebuffer through its own virtual address, so the text exists
++			 * twice: in the console's mapping (dirty in cache) and in ours. The
++			 * writeback from the console's cache lines lands after our clear and
++			 * paints the old text back. Flushing the PoC for the panel after
++			 * clearing is what makes the clear stick; repeating it a few times
++			 * covers lines that were still in flight.
+ 			 */
+-			for (uint32_t y = 0; y < fHeight; y++) {
+-				volatile uint32_t *row =
+-				    (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+-				for (uint32_t x = 0; x < fWidth; x++) {
+-					row[x] = 0;
+-				}
+-			}
+-			IOLog("SWEET FB: console muted, panel cleared\n");
++			fConsoleClearsLeft = 6;
++			IOLog("SWEET FB: console muted, panel will be cleared %u times\n",
++			    fConsoleClearsLeft);
+ 		}
+ 	}
+ 
+@@ -484,6 +485,25 @@
+ 		}
+ 		s->release();
+ 	}
++	/*
++	 * Clear the panel a handful of times over the first presents and flush the
++	 * PoC each time, so neither the console's writeback nor a late redraw can
++	 * put the old text back. Cheap enough at boot: 10 MiB per clear, six times.
++	 */
++	if (fConsoleClearsLeft > 0) {
++		for (uint32_t y = 0; y < fHeight; y++) {
++			volatile uint32_t *row =
++			    (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++			for (uint32_t x = 0; x < fWidth; x++) {
++				row[x] = 0;
++			}
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)fPixels,
++		    (size_t)fHeight * fRowBytes);
++		fConsoleClearsLeft--;
++		IOLog("SWEET FB: panel cleared, %u left, word0=%08x\n",
++		    fConsoleClearsLeft, *(volatile uint32_t *)fPixels);
++	}
+ 	sweet_fb_present_count++;
+ 	sweet_fb_skipped_total += layers_skipped;
+ 	if ((sweet_fb_present_count % 500) == 0) {
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1230,6 +1230,18 @@
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * The mute flag is checked in _cnputs(), which is one of several ways text
++	 * reaches this function -- vcattach replays the whole dmesg buffer through
++	 * vcputc() directly, and anything else that calls it bypasses the check.
++	 * Guarding here as well is what makes "muted" mean muted for every path.
++	 */
++	extern int sweet_console_muted;
++	if (sweet_console_muted && !panic_active()) {
++		return;
++	}
++#endif
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {
