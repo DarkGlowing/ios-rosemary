@@ -1,0 +1,143 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -636,23 +636,29 @@
+      g0|(1u<<8),g1,have_wrapper?"present":"absent");
+  if(!have_wrapper) {
+   /*
+-   * The GS registers are not where the DWC3 model puts them, so find them.
++   * Settled by measurement, and it ends a long argument.
+    *
+-   * The usb node of this phone's device tree covers <0x11200000 0x10000>; the
+-   * scan walks that and the u3_phy block at <0x11210000 0x1000>, printing only
+-   * what answers. GSNPSID is the landmark -- 0x5533xxxx is a Synopsys ID and
+-   * nothing else in this range looks like one. One boot with this scan beats
+-   * any further guessing about the register window.
++   * 0213 scanned 0xc000..0xd000 for a Synopsys ID and got this instead:
++   *
++   *   usb+0c000 = 01100020    <- CAPLENGTH/HCIVERSION, the same word as RD(0)
++   *   usb+0c010 = 01400f99    <- HCCPARAMS1, the same word as RD(0x10)
++   *   usb+0c500 = 02000002    <- RD(0x500), where HCCPARAMS1.xECP points
++   *
++   * 0xc000..0xcfff is a mirror of 0x0000..0x0fff. This controller exposes the
++   * xHCI capability/operational registers and nothing else in this window --
++   * there is no DWC3 wrapper here at all, which is why GCTL, GUSB2PHYCFG and
++   * GSNPSID always read zero: those writes were going into the alias.
++   *
++   * So the PHY cannot be configured through this mapping, and pretending
++   * otherwise with more writes would be the same mistake as 0204. The driver
++   * stops touching 0xc1xx and says what it found; the u3_phy block at
++   * <0x11210000 0x1000> from the device tree answered nothing either, so a
++   * different path (or the bootloader's own PHY setup) is all there is.
+    */
+-  printf("usbmsc: scanning for DWC3 registers\n");
+-  for(uint32_t o=0xc000;o<0xd000;o+=16) {
+-   uint32_t v=rd(sc.usb,o);
+-   if(v)printf("usbmsc: scan usb+%05x = %08x\n",o,v);
+-  }
+-  for(uint32_t o=0;o<0x1000&&sc.phy3;o+=16) {
+-   uint32_t v=rd(sc.phy3,o);
+-   if(v)printf("usbmsc: scan u3phy+%03x = %08x\n",o,v);
+-  }
++  printf("usbmsc: no DWC3 wrapper in 0x11200000 window (0xc000 is an alias of 0x000); "
++         "PHY registers are not reachable from here\n");
++  if(sc.phy3)printf("usbmsc: u3_phy block at 0x11210000 reads %08x %08x\n",
++      rd(sc.phy3,0),rd(sc.phy3,4));
+  }
+  if(have_wrapper) {
+   uint32_t phycfg=rd(sc.usb,0xc200);
+@@ -1220,9 +1226,19 @@
+  }
+  printf("usbmsc: VBUS off: port %s after %u ms (portsc=%08x)\n",
+      gone?"dropped":"did NOT drop",t_gone,rd(sc.op,o));
+- /* Not fatal: if the port never reports the disconnect, that means the rail
+-  * was not actually cut, which is worth knowing -- but the reconnect check
+-  * below decides whether the device is usable again either way. */
++ /*
++  * If the port never drops, VBUS was not actually cut: k88 cleared PMIC bit 0
++  * of register 0x11, read it back as 00, and PORTSC still reported CCS=1 the
++  * whole time. That bit is not the OTG boost enable, so "power cycled" was a
++  * false report -- and worse, the recovery returned success and the caller
++  * believed the device had been revived when it had never lost power.
++  */
++ if(!gone) {
++  printf("usbmsc: VBUS was NOT cut (bit 0 of PMIC 0x11 is not the OTG enable)\n");
++  /* Restore what was cleared and fail honestly. */
++  (void)bb_wr8(0x34,0x11,v|1u);
++  return EIO;
++ }
+ 
+  udelay(400000);                        /* 400 ms with no power at all */
+ 
+@@ -1315,11 +1331,20 @@
+  sc.failed=false;                 /* bot() and control() refuse while set */
+  sc.tag=0;                        /* BOT tags restart from a known point */
+ 
+- /* Stage 1: a new slot on the same port. Cheap, and it cannot lose the
+-  * device, which the port reset demonstrably does. */
+- int err=usbmsc_reattach();
+- usbmsc_diag_dump(err?"reattach failed":"reattach ok");
+- printf("usbmsc: reattach -> %d\n",err);
++ /*
++  * Order, and why.
++  *
++  * Plain re.Attach -- disable the slot and build a new one on the same port --
++  * has never once succeeded on this hardware: k80 "reattach -> 5", k87
++  * "reattach attempt 1..3 -> 5", k88 the same. When the device is hung it
++  * ignores the commands that re-attach needs, so trying it first only costs
++  * three timeouts before the step that actually works.
++  *
++  * The port reset goes first now. It is what the cold boot does on every boot,
++  * and a USB reset is the only thing that returns a hung bridge's USB state
++  * machine to Default so SETUP is answered again.
++  */
++ int err=EIO;
+ 
+  /*
+   * No controller restart.
+@@ -1336,8 +1361,35 @@
+   * the next I/O try again.
+   */
+  /*
+-  * The device has stopped answering, so give it a real power cycle and
+-  * re-address it.
++  * Reset the PORT -- the one thing that demonstrably brings this device back.
++  *
++  * The cold-boot path proves it on every single boot: start_controller() writes
++  * PORTSC with PP|PR, waits for PRC, and the device re-enumerates (k88:
++  * portsc 000202e1 before, 00000e03 with CCS+PED after). A USB port reset is
++  * also exactly what a hung mass-storage device needs: it forces the bridge's
++  * USB state machine back to Default, which is the only way to get SETUP
++  * answering again.
++  *
++  * The reason earlier attempts concluded "the reset loses the device" is 0187:
++  * that code wrote PORTSC back with the whole read value, PLS included, and
++  * writing a non-zero PLS forces the port into that link state. usbmsc_port_reset
++  * writes only PP|PR|PRC|CSC and waits for CCS+PED, which is what the boot does.
++  */
++ if(err) {
++  printf("usbmsc: device not answering, resetting the port\n");
++  int pr=usbmsc_port_reset();
++  printf("usbmsc: port reset -> %d (portsc=%08x)\n",pr,rd(sc.op,port_reg()));
++  if(pr==0) {
++   /* The slot is gone after a port reset; build a new one. */
++   err=usbmsc_reattach();
++   if(!err)err=usbmsc_test();
++   usbmsc_diag_dump(err?"port reset recovery failed":"port reset recovery ok");
++   printf("usbmsc: after port reset -> %d\n",err);
++  }
++ }
++
++ /*
++  * Still dead: now try removing its power.
+   *
+   * k87 is unambiguous about the shape of this failure: 131,555 transfers went
+   * through, then the device refused the SETUP stage of a control transfer
+@@ -1353,7 +1405,7 @@
+   * controller.
+   */
+  if(err) {
+-  printf("usbmsc: device not answering, cycling VBUS\n");
++  printf("usbmsc: still not answering, cycling VBUS\n");
+   int cyc=usbmsc_vbus_recover();
+   printf("usbmsc: VBUS recovery -> %d\n",cyc);
+   if(cyc==0) {
