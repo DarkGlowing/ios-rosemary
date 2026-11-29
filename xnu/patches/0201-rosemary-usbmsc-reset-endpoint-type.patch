@@ -1,0 +1,118 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -32,18 +32,16 @@
+  * also mean a lost one costs a quarter of the work to redo.
+  */
+ /*
+- * Bytes per BOT data transfer: one high-speed packet.
++ * Bytes per BOT data transfer.
+  *
+- * The failure follows the burst length. With 16 KiB the transaction error
+- * landed 512 bytes from the end of the transfer (k83); with 4 KiB the very
+- * next read failed at once, remaining = the whole 4096 (k84). An Innostor
+- * bridge on a USB-C OTG cable is dropping a packet somewhere inside a long
+- * burst, and the only variable the driver controls is how long that burst is.
+- * One 512-byte packet per TRB is the shortest burst USB allows on this link:
+- * a packet either arrives or is retried by the host controller, and no burst
+- * spans more than a single packet.
++ * Shortening this was tried and made things worse, which is worth recording so
++ * it is not tried again: 16 KiB got 15872 of 16384 bytes through before the
++ * transaction error (k83), 4 KiB died on the first packet (k84) and 512 bytes
++ * -- one packet -- also died on the first packet while making the boot 32
++ * times slower (k85, the whole log is 20 KB). The burst length is not the
++ * cause, and the extra transfers only cost time.
+  */
+-#define BOT_XFER 0x200u
++#define BOT_XFER 0x4000u
+ #define CMD 0x0000u
+ #define EVT 0x1000u
+ #define ERST 0x2000u
+@@ -617,14 +615,7 @@
+  struct usb_ring *r=in?&sc.bin:&sc.bout;
+  uint32_t dci=in?sc.in:sc.out,e[4];
+  if(in)sync_dma(off,size);else clean(off,size);
+- /*
+-  * Let the link drain between packets. Back-to-back TRBs on this controller
+-  * leave the previous packet's handshake in flight, and the transaction error
+-  * that has ended every boot since k77 is a handshake that did not complete.
+-  * 40 us is one frame at full speed -- invisible at boot, three orders of
+-  * magnitude cheaper than the eight-second stall it replaces.
+-  */
+- udelay(40);
++
+  /*
+   * Normal TRB: type 1 (bits 10-15), ISP (bit 5) and -- the part that was
+   * missing -- IOC (bit 16).
+@@ -690,17 +681,33 @@
+ }
+ 
+ /*
+- * Reset Endpoint, TRB type 15. Same layout as above: Endpoint ID in bits
+- * 20:16 and Slot ID in bits 31:24 of the CONTROL dword, dword 2 reserved.
++ * Reset Endpoint.
+  *
+- * This is the command for exactly the state k78 logged: after one transaction
+- * error the device context read slotstate=3 (Configured), ep0=Running,
+- * ep4=Running and ep3=2 (Halted) while the port was CCS=1, PED=1, U0. A
+- * halted endpoint on a configured slot is what Reset Endpoint exists for.
++ * The command TRB types are 9 Enable Slot, 10 Disable Slot, 11 Address Device,
++ * 12 Configure Endpoint, 13 Evaluate Context, 14 Reset Endpoint, 15 Stop
++ * Endpoint, 16 Set TR Dequeue Pointer, 17 Reset Device. The driver uses 9-12
++ * for enable/disable/address/configure and those work, so the numbering is not
++ * in doubt -- and this function was sending 15, Stop Endpoint, while calling
++ * itself Reset Endpoint.
++ *
++ * That one number explains every failure since k77:
++ *
++ *   - On a HALTED bulk pipe Stop Endpoint answers Context State Error (cc=19),
++ *     because stopping requires the endpoint to be Running. k84 and k85 both
++ *     log exactly that for DCI 3 and 4, which is why no recovery ever worked.
++ *   - On a RUNNING pipe it succeeds and STOPS it. k83 logged
++ *     "reset endpoint dci=1 cc=0" and the next DIAG read ep0=3 -- Stopped --
++ *     after which every control transfer timed out. The damage attributed to
++ *     the command-ring rewrite was this.
++ *
++ * Reset Endpoint (14), by contrast, is defined for the Halted state and puts
++ * the endpoint into Stopped, which is the state Set TR Dequeue Pointer (16)
++ * requires to restart the ring. The pair is the sequence Linux uses after a
++ * transfer error, in that order.
+  */
+ static int usbmsc_reset_endpoint(uint32_t dci) {
+  uint32_t e[4];
+- uint64_t trb=push(&sc.cmd,0,0,(sc.slot<<24)|(dci<<16)|(15u<<10));
++ uint64_t trb=push(&sc.cmd,0,0,(sc.slot<<24)|(dci<<16)|(14u<<10));
+  wr(sc.db,0,0);
+  if(event(33,trb,0,e)) {
+   printf("usbmsc: reset endpoint dci=%u cc=%u\n",dci,e[2]>>24);
+@@ -988,23 +995,15 @@
+     */
+    sc.transport_error=false;
+    /*
+-    * Reset Endpoint is the textbook repair, and on this controller it is
+-    * refused once a transaction error has halted a bulk pipe:
+-    *
+-    *   k83: reset endpoint dci=1 cc=0     (EP0, quiet at the time)
+-    *   k84: reset endpoint dci=3 cc=19    (the pipe that actually halted)
+-    *        reset endpoint dci=4 cc=19
+-    *
+-    * cc=19 is Context State Error, while the same DIAG line reads ep3=2,
+-    * which is Halted -- the one state the command is defined for. Two
+-    * candidate explanations fit, and the log cannot separate them: either the
+-    * device context we read back is stale, or the controller refuses endpoint
+-    * commands for a slot it considers torn down. Either way the driver cannot
+-    * repair it from here, so one attempt is made and the caller is told the
+-    * truth instead of three more timeouts per I/O.
++    * Reset Endpoint, then Set TR Dequeue: the first moves a Halted endpoint to
++    * Stopped, the second restarts its ring from the top. This is the sequence
++    * Linux runs for a halted endpoint after a transfer error, and until 0201
++    * this driver could not run it: Reset Endpoint was being sent as Stop
++    * Endpoint (type 15 instead of 14), which is refused with Context State
++    * Error on exactly the state it was meant to repair.
+     */
+-   if(attempt>=1) {
+-    printf("usbmsc: endpoints will not reset, stopping here\n");
++   if(attempt>=2) {
++    printf("usbmsc: endpoint reset did not take, stopping here\n");
+     break;
+    }
+    printf("usbmsc: transport retry %u, resetting the halted endpoints\n",attempt+1);
