@@ -1,0 +1,285 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -1246,85 +1246,111 @@
+  *     0x4e device and the INFRA/IPPC writes after restoring it. Here the whole
+  *     sequence is replayed, and every register is read back and printed.
+  */
++/*
++ * Take the device's power away and give it back, using every mechanism whose
++ * effect can be observed.
++ *
++ * k90 finally showed that one of them works: writing PORTSC with PP=0 drops
++ * CCS to zero, so the host controller really does control port power. It also
++ * showed the mistake around it -- the PMIC half of the sequence was only run
++ * when PP failed to drop the port, so on k90 it never ran at all, and the
++ * question "is the rail actually cut" was never asked.
++ *
++ * Both mechanisms now run, every time, in this order:
++ *
++ *   PP=0                      the specified xHCI way
++ *   PMIC 0x1d |= 0x80, 0x15 = 0x5c, 0x11 &= ~1
++ *                             what the boot path does before restoring power
++ *   wait for CCS=0            the only proof that the device lost power
++ *   400 ms with no power      cheap, and it is what a bridge needs to reset
++ *   PMIC restore, PP=1, PHY   back exactly as a cold boot brings it up
++ *   port reset                PP=1 leaves the port in RxDetect; the boot path
++ *                             always follows power-up with PR
++ *   wait for CCS and PED
++ */
+ static int usbmsc_vbus_recover(void) {
+  uint32_t o=port_reg();
+  uint8_t v11=0,v15=0,v1d=0;
+ 
+  if(bb_rd8(0x34,0x11,&v11)||bb_rd8(0x34,0x15,&v15)||bb_rd8(0x34,0x1d,&v1d))return EIO;
+- printf("usbmsc: POWER before: pmic 11=%02x 15=%02x 1d=%02x portsc=%08x\n",
+-     v11,v15,v1d,rd(sc.op,o));
++ printf("usbmsc: POWER before: pmic 11=%02x 15=%02x 1d=%02x portsc=%08x usbsts=%08x\n",
++     v11,v15,v1d,rd(sc.op,o),rd(sc.op,4));
+  /*
+-  * Ask the Type-C controller at 0x4e what it sees on the connector.
+-  *
+-  * It is the only device in reach that measures the thing in question: whether
+-  * 5 V is present on the port and whether anything is attached to it. PORTSC
+-  * tells us what the host controller thinks; if the two ever disagree, that is
+-  * the answer, and if they agree about VBUS being present while the device is
+-  * silent, the device itself is the problem rather than the power rail.
++  * The Type-C controller at 0x4e is the only thing in reach that measures the
++  * connector rather than the host controller's view of it. Its registers read
++  * cf 29 60 63 93 34 12 .. in every attempt so far, i.e. it never changes, but
++  * one line per recovery costs nothing and would show the moment VBUS really
++  * goes away.
+   */
+- for(uint8_t r=0;r<0x10;r++) {
+-  uint8_t d=0;
+-  if(!bb_rd8(0x4e,r,&d))printf("usbmsc: type-c[%02x]=%02x%s",r,d,(r&7)==7?"\n":" ");
++ {
++  uint8_t tc[6]={0,0,0,0,0,0};
++  for(uint8_t r=0;r<6;r++)(void)bb_rd8(0x4e,r,&tc[r]);
++  printf("usbmsc: POWER before: type-c %02x %02x %02x %02x %02x %02x\n",
++      tc[0],tc[1],tc[2],tc[3],tc[4],tc[5]);
+  }
+ 
+- /* --- mechanism 1: PORTSC.PP ------------------------------------------ */
+- wr(sc.op,o,PORTSC_CSC|PORTSC_PRC|PORTSC_PR);   /* PP=0, everything else clear */
++ /* --- cut: PP first, then the PMIC -------------------------------- */
++ wr(sc.op,o,PORTSC_CSC|PORTSC_PRC);              /* PP = 0 */
++ (void)bb_wr8(0x34,0x1d,(uint8_t)(v1d|0x80));
++ (void)bb_wr8(0x34,0x15,0x5c);
++ (void)bb_wr8(0x34,0x11,(uint8_t)(v11&~1u));
++
++ uint8_t c11=0,c15=0,c1d=0;
++ (void)bb_rd8(0x34,0x11,&c11);(void)bb_rd8(0x34,0x15,&c15);(void)bb_rd8(0x34,0x1d,&c1d);
++ printf("usbmsc: POWER cut: pmic 11=%02x 15=%02x 1d=%02x\n",c11,c15,c1d);
++
+  bool gone=false;uint32_t t_gone=0;
+- for(uint32_t t=0;t<100;t++) {
++ for(uint32_t t=0;t<150;t++) {
+   if(!(rd(sc.op,o)&PORTSC_CCS)){gone=true;t_gone=t*10;break;}
+   udelay(10000);
+  }
+- printf("usbmsc: PP=0: port %s after %u ms (portsc=%08x)\n",
++ printf("usbmsc: POWER cut: port %s after %u ms (portsc=%08x)\n",
+      gone?"dropped":"did NOT drop",t_gone,rd(sc.op,o));
+ 
+- if(!gone) {
+-  /* --- mechanism 2: the full boot PMIC sequence ------------------------ */
+-  printf("usbmsc: PP does not control VBUS here, using the boot PMIC sequence\n");
+-  (void)bb_wr8(0x34,0x1d,(uint8_t)(v1d|0x80));
+-  (void)bb_wr8(0x34,0x15,0x5c);
+-  (void)bb_wr8(0x34,0x11,(uint8_t)(v11&~1u));
+-  uint8_t c11=0,c15=0,c1d=0;
+-  (void)bb_rd8(0x34,0x11,&c11);(void)bb_rd8(0x34,0x15,&c15);(void)bb_rd8(0x34,0x1d,&c1d);
+-  printf("usbmsc: POWER off: pmic 11=%02x 15=%02x 1d=%02x\n",c11,c15,c1d);
+-  for(uint32_t t=0;t<100;t++) {
+-   if(!(rd(sc.op,o)&PORTSC_CCS)){gone=true;t_gone=t*10;break;}
+-   udelay(10000);
+-  }
+-  printf("usbmsc: PMIC off: port %s after %u ms (portsc=%08x)\n",
+-      gone?"dropped":"did NOT drop",t_gone,rd(sc.op,o));
+- }
+-
+- /* No power for a while, whichever way it was cut. */
+- udelay(400000);
++ udelay(400000);                                 /* 400 ms unpowered */
+ 
+- /* --- restore --------------------------------------------------------- */
++ /* --- restore ------------------------------------------------------ */
+  (void)bb_wr8(0x34,0x11,(uint8_t)(v11|1u));
+- udelay(100000);
+- /* The rest of the boot sequence, so the rail and session are set up exactly
+-  * as they are at a cold boot. */
++ udelay(50000);
+  (void)bb_wr8(0x4e,0x1a,5);(void)bb_wr8(0x4e,4,0x10);
+  wr(sc.infra,0xa8,(1u<<1)|(1u<<31));wr(sc.infra,0x84,1u<<8);
+  wr(sc.ippc,0,rd(sc.ippc,0)&~1u);wr(sc.ippc,4,rd(sc.ippc,4)&~1u);
+- wr(sc.op,o,PORTSC_PP|PORTSC_CSC|PORTSC_PRC);   /* PP=1 */
++ wr(sc.op,o,PORTSC_PP|PORTSC_CSC|PORTSC_PRC);    /* PP = 1 */
+  if(usbmsc_phy_on())return EIO;
++ udelay(50000);
+ 
+- bool back=false;uint32_t waited=0;
+- for(uint32_t t=0;t<300;t++) {
+-  uint32_t ps=rd(sc.op,o);
+-  if(ps&(PORTSC_CSC|PORTSC_PRC))wr(sc.op,o,PORTSC_PP|PORTSC_CSC|PORTSC_PRC);
+-  if((ps&PORTSC_CCS)&&(ps&PORTSC_PED)){back=true;waited=t*10;break;}
++ uint32_t ps=rd(sc.op,o);
++ printf("usbmsc: POWER on: portsc=%08x (before any reset)\n",ps);
++
++ /*
++  * A stick that has just lost power needs time to boot before it drives its
++  * pull-up, so give it up to a second and clear the change bits as they show.
++  * Without this the port reset below runs on a port that has nothing attached
++  * yet, which is exactly how the earlier attempts wasted their one chance.
++  */
++ bool seen=false;uint32_t t_seen=0;
++ for(uint32_t t=0;t<100;t++) {
++  uint32_t q=rd(sc.op,o);
++  if(q&(PORTSC_CSC|PORTSC_PRC))wr(sc.op,o,PORTSC_PP|PORTSC_CSC|PORTSC_PRC);
++  if(q&PORTSC_CCS){seen=true;t_seen=t*10;break;}
+   udelay(10000);
+  }
+- if(!back&&(rd(sc.op,o)&PORTSC_CCS)) {
+-  printf("usbmsc: connected but not enabled, one port reset\n");
+-  if(usbmsc_port_reset()==0)back=true;
+- }
+- printf("usbmsc: POWER on: device %s after %u ms (portsc=%08x)\n",
+-     back?"back":"did NOT return",waited,rd(sc.op,o));
+- return back?0:ENODEV;
++ printf("usbmsc: POWER on: device %s after %u ms\n",seen?"appeared":"did NOT appear",t_seen);
++ if(!seen)return ENODEV;
++
++ /*
++  * PP=1 alone leaves the port in RxDetect. The cold-boot path never relies on
++  * power alone either: start_controller() follows it with a port reset on
++  * every boot, and the device re-enumerates. Same here.
++  */
++ int pr=usbmsc_port_reset();
++ printf("usbmsc: POWER on: reset -> %d (portsc=%08x)\n",pr,rd(sc.op,o));
++ if(pr)return ENODEV;
++ return 0;
+ }
+ 
+ 
++
+ static int usbmsc_reattach_once(void) {
+  (void)command(10,0,sc.slot<<24,NULL);          /* Disable Slot, best effort */
+  udelay(5000);
+@@ -1424,77 +1450,42 @@
+   * only makes a live port lose the device. So it is now the last step, taken
+   * only when PORTSC still shows a connected device that will not enumerate.
+   */
+- if(err&&(rd(sc.op,port_reg())&PORTSC_CCS)==0) {
+-  printf("usbmsc: port has no device, power cycle is the only option\n");
+-  int cyc=usbmsc_vbus_recover();
+-  printf("usbmsc: POWER recovery -> %d\n",cyc);
+-  if(cyc==0) {
+-   err=usbmsc_reattach();
+-   if(!err)err=usbmsc_test();
+-   usbmsc_diag_dump(err?"power recovery failed":"power recovery ok");
+-   printf("usbmsc: after power cycle -> %d\n",err);
+-  }
+- }
+-
+  /*
+-  * Reset the PORT, but only if a device is still attached to it.
++  * Power cycle first, and only once.
+   *
+-  * The cold-boot path does exactly this on every boot and the device
+-  * re-enumerates (k88: portsc 000202e1 before, 00000e03 with CCS+PED after), so
+-  * the sequence itself is right. What k89 added is the other half: when the
+-  * device has already stopped answering, a reset does not bring it back --
+-  * "port reset -> 19 (portsc=000002a0)" -- it only leaves the port in RxDetect.
+-  * So this step handles a device that is present but wedged, and the power
+-  * cycle handles one that is gone.
++  * k90 measured what the alternatives are worth on a device that has stopped
++  * answering: a port reset drops the port to RxDetect and nothing comes back
++  * ("port reset -> 19, portsc=000002a0"), and the endpoint resets leave EP0
++  * Stopped, which only makes the control transfers that follow impossible. The
++  * one mechanism that provably changes the state of the port is port power: PP=0
++  * took CCS from 1 to 0 on every attempt.
+   *
+-  * The reason earlier attempts concluded "the reset loses the device" is 0187:
+-  * that code wrote PORTSC back with the whole read value, PLS included, and
+-  * writing a non-zero PLS forces the port into that link state. usbmsc_port_reset
+-  * writes only PP|PR|PRC|CSC and waits for CCS+PED, which is what the boot does.
++  * So the cycle runs first, with both mechanisms, and if the device comes back
++  * everything after it is a normal enumeration.
+   */
+  if(err) {
+-  printf("usbmsc: device not answering, resetting the port\n");
+-  int pr=usbmsc_port_reset();
+-  printf("usbmsc: port reset -> %d (portsc=%08x)\n",pr,rd(sc.op,port_reg()));
+-  if(pr==0) {
+-   /* The slot is gone after a port reset; build a new one. */
++  printf("usbmsc: device not answering, power cycling\n");
++  int cyc=usbmsc_vbus_recover();
++  printf("usbmsc: POWER recovery -> %d\n",cyc);
++  usbmsc_diag_dump(cyc?"power cycle failed":"power cycle ok");
++  if(cyc==0) {
+    err=usbmsc_reattach();
+    if(!err)err=usbmsc_test();
+-   usbmsc_diag_dump(err?"port reset recovery failed":"port reset recovery ok");
+-   printf("usbmsc: after port reset -> %d\n",err);
++   usbmsc_diag_dump(err?"enumerate after power failed":"enumerate after power ok");
++   printf("usbmsc: after power cycle -> %d\n",err);
+   }
+  }
+ 
+  /*
+-  * Still dead: try removing its power once more, now that a port reset has
+-  * also failed. This covers the case where the device was present but wedged
+-  * in a way the reset could not clear.
+-  *
+-  * k87 is unambiguous about the shape of this failure: 131,555 transfers went
+-  * through, then the device refused the SETUP stage of a control transfer
+-  * (8 bytes remaining, Transaction Error) and accepted nothing afterwards,
+-  * while the port kept reporting CCS=1 PED=1 U0. Reset Endpoint on the halted
+-  * bulk pipe succeeded and changed nothing. An enumerated device on a healthy
+-  * port that ignores control requests is a device that has locked up, and the
+-  * only thing that revives one is losing VBUS.
++  * No separate port-reset stage any more.
+   *
+-  * This is not 0189/0191 repeated: those cycled power and then let
+-  * start_controller() run HCRST, which is what lost the port for good. Here
+-  * only VBUS is cycled, and the device is re-enumerated without touching the
+-  * controller.
++  * usbmsc_vbus_recover() already ends with a port reset, which is the only
++  * place it belongs: PP=1 leaves the port in RxDetect and the reset is what
++  * makes the controller re-arm. A bare port reset, with no power cycle behind
++  * it, has been measured twice and drops the port every time -- k89 "port
++  * reset -> 19 (portsc=000002a0)", k90 the same -- so running it again here
++  * would only cost time and another chance to lose the device.
+   */
+- if(err) {
+-  printf("usbmsc: still not answering, cycling VBUS\n");
+-  int cyc=usbmsc_vbus_recover();
+-  printf("usbmsc: VBUS recovery -> %d\n",cyc);
+-  if(cyc==0) {
+-   err=usbmsc_reattach();
+-   if(!err)err=usbmsc_test();
+-   usbmsc_diag_dump(err?"vbus recovery failed":"vbus recovery ok");
+-   printf("usbmsc: after VBUS cycle -> %d\n",err);
+-  }
+- }
+-
+  usbmsc_in_recovering=false;
+  if(err) {
+   sc.failed=true;
+@@ -1580,7 +1571,16 @@
+    * diagnosis after the wrong endpoint.
+    */
+   uint32_t fdci=stage==2?(in?sc.in:sc.out):(stage==1?sc.out:sc.in);
+-  printf("usbmsc: TRANSPORT FAIL ok=%llu fail=%llu last_ok_lba=%llu now_lba=%llu gap_ms=%llu failed_dci=%u stage=%u (%s)\n",
++  /*
++    * Uptime, not wall clock: the RTC is not set, so the only time base that
++    * means anything is how long the kernel has been running. Every boot so far
++    * has failed after roughly the same number of transfers, and this column
++    * answers whether that is a count or a duration.
++    */
++   uint64_t up_ns=0;
++   absolutetime_to_nanoseconds(mach_absolute_time(),&up_ns);
++   printf("usbmsc: TRANSPORT FAIL uptime_ms=%llu ok=%llu fail=%llu last_ok_lba=%llu now_lba=%llu gap_ms=%llu failed_dci=%u stage=%u (%s)\n",
++       (unsigned long long)(up_ns/1000000ull),
+       (unsigned long long)sc.xf_ok,(unsigned long long)sc.xf_fail,
+       (unsigned long long)sc.last_ok_lba,(unsigned long long)sc.cur_lba,
+       (unsigned long long)dt_ms,fdci,stage,
