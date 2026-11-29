@@ -20,6 +20,11 @@ on:
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
+      # The shim's board.h picks the panel address from -DROSEMARY, and getting
+      # that wrong silently sends every iOS frame to memory nothing scans out.
+      # A change here has to rebuild, or the image looks unchanged and correct.
+      - "shim/**"
+      - "tools/**"
 
 concurrency:
   group: xnu-${{ github.ref }}
