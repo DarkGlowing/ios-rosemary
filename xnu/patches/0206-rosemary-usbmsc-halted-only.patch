@@ -1,0 +1,184 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -571,18 +571,33 @@
+   * otherwise enumerated and enumerated on a live port, which is what every
+   * log since k77 shows. Linux clears both before starting the controller.
+   */
+- uint32_t phycfg=rd(sc.usb,0xc200);
+- phycfg&=~(1u<<31);          /* PHYSoftRst = 0 */
+- phycfg&=~(1u<<6);           /* SUSPHY     = 0: no auto-suspend */
+- wr(sc.usb,0xc200,phycfg);udelay(1000);
++ /*
++  * Only touch the wrapper if it answers. k86 read GSNPSID as 0 at this base,
++  * which means the DWC3 register block is not behind this window on this SoC
++  * (the xHCI part of the same 64 KiB block reads back correctly, so the
++  * mapping itself is fine). Writing PHY configuration into an address that
++  * reads 0 changes nothing and hides the fact that the PHY was never
++  * configured -- the honest thing is to skip it and say so.
++  */
++ bool have_wrapper=(rd(sc.usb,0xc120)&0xffff0000u)==0x55330000u;
++ if(have_wrapper) {
++  uint32_t phycfg=rd(sc.usb,0xc200);
++  phycfg&=~(1u<<31);         /* PHYSoftRst = 0 */
++  phycfg&=~(1u<<6);          /* SUSPHY     = 0: no auto-suspend */
++  wr(sc.usb,0xc200,phycfg);udelay(1000);
++ } else {
++  printf("usbmsc: no DWC3 wrapper at 0x11200000 (gsnpsid=0), PHY settings not touched\n");
++ }
+  /*
+   * GCTL.CoreSoftReset must be clear before the controller is started;
+   * GCTL.DsblSusp is set so the link does not drop into suspend on its own.
+   */
+- gctl=rd(sc.usb,0xc110);
+- gctl&=~(1u<<10);            /* CoreSoftReset */
+- gctl|= (1u<<8);             /* DsblSusp */
+- wr(sc.usb,0xc110,gctl);udelay(1000);
++ if(have_wrapper) {
++  gctl=rd(sc.usb,0xc110);
++  gctl&=~(1u<<10);           /* CoreSoftReset */
++  gctl|= (1u<<8);            /* DsblSusp */
++  wr(sc.usb,0xc110,gctl);udelay(1000);
++ }
+  printf("usbmsc: gctl=%08x prtcap=%u -> %08x\n",
+    gctl,prtcap,rd(sc.usb,0xc110));
+  uint32_t cap=rd(sc.usb,0),hcs=rd(sc.usb,4),hcc=rd(sc.usb,0x10);
+@@ -645,6 +660,8 @@
+      rd(sc.op,0x38),rd(sc.rt,8),
+      (unsigned long long)rd64(sc.rt,0x10),(unsigned long long)phys(ERST),
+      (unsigned long long)rd64(sc.rt,0x18));
++ printf("usbmsc: OFFSETS caplen=%u dboff=%08x rtsoff=%08x -> op=%08x rt=%08x db=%08x\n",
++     caplen,dbo,rto+(0),caplen,rto+0x20,dbo);
+  if(bits(sc.op,4,1,0,100000))return ETIMEDOUT;
+  for(uint32_t i=0;i<ports;i++) {
+   uint32_t o=0x400+i*16;
+@@ -926,6 +943,43 @@
+  * requires to restart the ring. The pair is the sequence Linux uses after a
+  * transfer error, in that order.
+  */
++static int usbmsc_reset_endpoint(uint32_t dci);
++static int usbmsc_set_dequeue(uint32_t dci,uint32_t ring_off);
++
++/* Endpoint state as the controller wrote it back: 0 Disabled, 1 Running,
++ * 2 Halted, 3 Stopped, 4 Error. */
++static uint32_t usbmsc_ep_state(uint32_t dci) {
++ sync_dma(OUTPUT,1024);
++ return ((uint32_t *)mem(OUTPUT+dci*32))[0]&7u;
++}
++
++/*
++ * Put one endpoint back into service, but only if it needs it.
++ *
++ * Reset Endpoint is defined for Halted and Stopped only; on a Running endpoint
++ * the controller answers Context State Error, which is correct behaviour and
++ * not a fault. k86 hit exactly that: the halted endpoint was EP4, the driver
++ * reset EP3 as well (Running), took the cc=19 as a failure, and the log looked
++ * like recovery was broken when the command for EP4 had in fact returned
++ * Success -- it simply printed nothing.
++ */
++static int usbmsc_revive_ep(uint32_t dci) {
++ uint32_t st=usbmsc_ep_state(dci);
++ if(st!=2u&&st!=3u) {
++  printf("usbmsc: ep%u is %s, no reset needed\n",dci,usbmsc_ep_state_name(st));
++  return 0;
++ }
++ printf("usbmsc: ep%u is %s, resetting\n",dci,usbmsc_ep_state_name(st));
++ init_ring(dci==1?&sc.ep0:(dci==sc.in?&sc.bin:&sc.bout),
++     dci==1?EP0:(dci==sc.in?BIN:BOUT));
++ int err=usbmsc_reset_endpoint(dci);
++ if(err)return err;
++ err=usbmsc_set_dequeue(dci,dci==1?EP0:(dci==sc.in?BIN:BOUT));
++ if(err)return err;
++ printf("usbmsc: ep%u back to %s\n",dci,usbmsc_ep_state_name(usbmsc_ep_state(dci)));
++ return 0;
++}
++
+ static int usbmsc_reset_endpoint(uint32_t dci) {
+  uint32_t e[4];
+  uint64_t trb=push(&sc.cmd,0,0,(sc.slot<<24)|(dci<<16)|(14u<<10));
+@@ -1178,10 +1232,19 @@
+    absolutetime_to_nanoseconds(now-sc.last_ok_at,&ns);
+    dt_ms=ns/1000000ull;
+   }
+-  printf("usbmsc: TRANSPORT FAIL ok=%llu fail=%llu last_ok_lba=%llu now_lba=%llu gap_ms=%llu dci=%u dir=%s stage=%u\n",
++  /*
++   * Print the endpoint and direction of the stage that failed, not of the
++   * command. The CBW always travels on the OUT pipe and the CSW always on the
++   * IN pipe, whatever direction the data stage had -- k86 reported dci=3
++   * dir=in for a failure that happened on dci=4, which sent one round of
++   * diagnosis after the wrong endpoint.
++   */
++  uint32_t fdci=stage==2?(in?sc.in:sc.out):(stage==1?sc.out:sc.in);
++  printf("usbmsc: TRANSPORT FAIL ok=%llu fail=%llu last_ok_lba=%llu now_lba=%llu gap_ms=%llu failed_dci=%u stage=%u (%s)\n",
+       (unsigned long long)sc.xf_ok,(unsigned long long)sc.xf_fail,
+       (unsigned long long)sc.last_ok_lba,(unsigned long long)sc.cur_lba,
+-      (unsigned long long)dt_ms,in?sc.in:sc.out,in?"in":"out",stage);
++      (unsigned long long)dt_ms,fdci,stage,
++      stage==1?"CBW out":(stage==2?(in?"data in":"data out"):"CSW in"));
+  }
+  return err?err:EIO;
+ }
+@@ -1242,25 +1305,49 @@
+     * commands work, and they are exactly what a halted endpoint needs.
+     */
+    sc.transport_error=false;
+-   /*
+-    * Reset Endpoint, then Set TR Dequeue: the first moves a Halted endpoint to
+-    * Stopped, the second restarts its ring from the top. This is the sequence
+-    * Linux runs for a halted endpoint after a transfer error, and until 0201
+-    * this driver could not run it: Reset Endpoint was being sent as Stop
+-    * Endpoint (type 15 instead of 14), which is refused with Context State
+-    * Error on exactly the state it was meant to repair.
+-    */
+    if(attempt>=2) {
+     printf("usbmsc: endpoint reset did not take, stopping here\n");
+     break;
+    }
+-   printf("usbmsc: transport retry %u, resetting the halted endpoints\n",attempt+1);
+-   if(sc.in){init_ring(&sc.bin,BIN);(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
+-   if(sc.out){init_ring(&sc.bout,BOUT);(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
+-   /* An xHCI halt usually mirrors a device-side stall; clear it there too. */
+-   (void)control(0x02,1,0,sc.in,0);
+-   (void)control(0x02,1,0,sc.out,0);
+-   udelay(20000);
++   printf("usbmsc: transport retry %u: ep0=%s ep%u=%s ep%u=%s\n",attempt+1,
++       usbmsc_ep_state_name(usbmsc_ep_state(1)),
++       sc.in,usbmsc_ep_state_name(usbmsc_ep_state(sc.in)),
++       sc.out,usbmsc_ep_state_name(usbmsc_ep_state(sc.out)));
++
++   /*
++    * Order matters, and k86 shows why.
++    *
++    * EP0 comes first. Every repair below is a command, and a command needs a
++    * working control pipe; in k86 EP0 was still Running at the first failure
++    * but Halted by the second, and from then on nothing could be sent at all.
++    * Revive it before it is needed, not after.
++    *
++    * Then the BOT class reset, which is the device-side half: a bulk-only
++    * transport that answered a transaction error still holds the queued CBW
++    * and will stall the next one until it is told to drop it.
++    *
++    * Then the data endpoints, each only if it is actually Halted.
++    */
++   (void)usbmsc_revive_ep(1);
++   udelay(5000);
++   if(usbmsc_ep_state(1)==1u) {
++    int e2=control(0x21,0xff,0,sc.iface,0);
++    printf("usbmsc: BOT class reset -> %d\n",e2);
++    /* CLEAR_FEATURE(ENDPOINT_HALT) on both pipes; the device mirror of the
++     * halt the controller already cleared. */
++    if(sc.in)(void)control(0x02,1,0,sc.in,0);
++    if(sc.out)(void)control(0x02,1,0,sc.out,0);
++    udelay(10000);
++   } else {
++    printf("usbmsc: ep0 not usable, skipping the class reset\n");
++   }
++   (void)usbmsc_revive_ep(sc.in);
++   (void)usbmsc_revive_ep(sc.out);
++   printf("usbmsc: after repair ep0=%s ep%u=%s ep%u=%s\n",
++       usbmsc_ep_state_name(usbmsc_ep_state(1)),
++       sc.in,usbmsc_ep_state_name(usbmsc_ep_state(sc.in)),
++       sc.out,usbmsc_ep_state_name(usbmsc_ep_state(sc.out)));
++   udelay(5000);
+    continue;
+   }
+   if(sc.failed)return err;
