@@ -1,0 +1,57 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -1049,7 +1049,26 @@
+  if(sc.tel_at==0){sc.tel_at=now;sc.tel_bytes=0;return;}
+  uint64_t dt_ns=0;
+  absolutetime_to_nanoseconds(now-sc.tel_at,&dt_ns);
+- if(dt_ns<5000000000ull)return;                 /* once per 5 s */
++	/*
++	 * Once per 30 s, not 5.
++	 *
++	 * The 5-second rate found the fault it was added for: 131,555 transfers,
++	 * then a clean 79-minute run at 3.6 GB with no errors. What the log needs
++	 * now is room for the framebuffer diagnostics, and the biggest consumer of
++	 * the 4 MiB ring was 495 PMIC samples from a rail that never moved once.
++	 * usbmscperiod=<ms> overrides it if the detail is needed again.
++	 */
++	static uint64_t period_ns;
++	if (period_ns == 0) {
++		uint32_t ms = 0;
++		if (!PE_parse_boot_argn("usbmscperiod", &ms, sizeof(ms)) || ms == 0) {
++			ms = 30000;
++		}
++		period_ns = (uint64_t)ms * 1000000ull;
++	}
++	if (dt_ns < period_ns) {
++		return;
++	}
+  uint64_t bytes=sc.bytes_in+sc.bytes_out;
+  uint64_t dB=bytes-sc.tel_bytes;
+  uint64_t up_ns=0;
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6253,6 +6253,7 @@
+  * turns the whole thing off if a name has to be brought back.
+  */
+ static unsigned int rosemary_exec_logged;
++static unsigned int rosemary_exec_refused;
+ 
+ static int
+ rosemary_exec_blocked(const char *nm)
+@@ -6297,7 +6298,15 @@
+ 		int noexec = 1;
+ 		PE_parse_boot_argn("rosemarynoexec", &noexec, sizeof(noexec));
+ 		if (noexec && rosemary_exec_blocked(nm)) {
+-			printf("ROSEMARY EXEC: refused %s (cannot run on this hardware)\n", nm);
++			/*
++			 * launchd retries a blocked job for as long as it believes the
++			 * service can start, which came to 861 lines in one boot. The first
++			 * few dozen prove the block works; the rest only fill the ring.
++			 */
++			if (rosemary_exec_refused < 32) {
++				rosemary_exec_refused++;
++				printf("ROSEMARY EXEC: refused %s (cannot run on this hardware)\n", nm);
++			}
+ 			vnode_putname(nm);
+ 			return ENOENT;
+ 		}

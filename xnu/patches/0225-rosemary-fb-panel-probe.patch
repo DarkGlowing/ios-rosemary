@@ -1,0 +1,135 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -37,6 +37,8 @@
+ #include "SweetSurface.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++extern "C" void sweet_early_disable(void);   /* osfmk/arm64/sweet_early.c */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -185,6 +187,65 @@
+ 	}
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
++#if defined(ROSEMARY)
++	/*
++	 * Which address is the panel?
++	 *
++	 * The boot arguments say 0x9c000000 with a 4320-byte row, and this driver
++	 * has copied every iOS frame there. The kernel text console also draws
++	 * there, and that text IS visible on the phone -- so 0x9c000000 reaches the
++	 * panel. But clearing exactly that memory, six times, with a PoC flush in
++	 * between, does not remove the text, so something about that picture is
++	 * still wrong.
++	 *
++	 * Rather than replace one assumption with another, this boot can paint a
++	 * marker at both candidate addresses and report what it sees:
++	 *
++	 *   rosemaryfbtest=1        paint a red band at 0x9c000000 and a green band
++	 *                           at 0x7bd20000 during start(), and log both
++	 *   rosemaryfbaddr=0x...    use this base address for the GUI surface
++	 *
++	 * One boot with the test answers the question: whichever colour appears is
++	 * the panel, and the other address is the blind buffer.
++	 */
++	uint64_t force = 0;
++	PE_parse_boot_argn("rosemaryfbaddr", &force, sizeof(force));
++	if (force != 0) {
++		IOLog("SWEET FB: base address overridden by boot arg: 0x%llx (was 0x%llx)\n",
++		    (unsigned long long)force, (unsigned long long)fPhys);
++		fPhys = force;
++	}
++	int fbtest = 0;
++	if (PE_parse_boot_argn("rosemaryfbtest", &fbtest, sizeof(fbtest)) && fbtest != 0) {
++		struct { uint64_t pa; uint32_t colour; const char *what; } probe[] = {
++			{ 0x9c000000ULL, 0xffff0000u, "red at 0x9c000000" },
++			{ 0x7bd20000ULL, 0xff00ff00u, "green at 0x7bd20000" },
++		};
++		for (unsigned i = 0; i < 2; i++) {
++			vm_offset_t va = ml_io_map(probe[i].pa, 0x200000);
++			if (va == 0) {
++				IOLog("SWEET FB: fbtest %s: map failed\n", probe[i].what);
++				continue;
++			}
++			/* A 200-pixel band across the top, and one across the middle. */
++			for (uint32_t y = 0; y < 200; y++) {
++				volatile uint32_t *row = (volatile uint32_t *)(va + (uint64_t)y * 4320);
++				for (uint32_t x = 0; x < 1080; x++) {
++					row[x] = probe[i].colour;
++				}
++			}
++			for (uint32_t y = 1200; y < 1400; y++) {
++				volatile uint32_t *row = (volatile uint32_t *)(va + (uint64_t)y * 4320);
++				for (uint32_t x = 0; x < 1080; x++) {
++					row[x] = probe[i].colour;
++				}
++			}
++			FlushPoC_DcacheRegion((vm_offset_t)va, (size_t)200 * 4320);
++			IOLog("SWEET FB: fbtest wrote %s (read back %08x)\n",
++			    probe[i].what, *(volatile uint32_t *)va);
++		}
++	}
++#endif
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
+@@ -359,6 +420,7 @@
+  * with nothing to show, and that becomes visible instead of inferred.
+  */
+ static uint64_t sweet_fb_present_count;
++static uint64_t copies_done;
+ static uint64_t sweet_fb_skipped_total;
+ 
+ void
+@@ -388,6 +450,14 @@
+ 			 * clearing is what makes the clear stick; repeating it a few times
+ 			 * covers lines that were still in flight.
+ 			 */
++			/*
++			 * kprintf reaches the screen through _cnputc -> vcputc_options,
++			 * which 0224 already guards. The early framebuffer console in
++			 * sweet_early.c is a second path at its own address; disabling it
++			 * costs nothing and removes a whole class of "why is this text
++			 * still here" questions.
++			 */
++			sweet_early_disable();
+ 			fConsoleClearsLeft = 6;
+ 			IOLog("SWEET FB: console muted, panel will be cleared %u times\n",
+ 			    fConsoleClearsLeft);
+@@ -482,6 +552,34 @@
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
++			/*
++			 * Commit the copy before the display can read it.
++			 *
++			 * fPixels is a write-combined mapping (sweet_surface_create_physical
++			 * asks for kIOMapWriteCombineCache), and nothing here waited for
++			 * those writes to leave the combine buffers. On this SoC that is
++			 * not theoretical: the panel is scanned out of DRAM by the ABL's
++			 * display pipe, not by anything this CPU controls, so a copy that
++			 * is still sitting in the write-combine queue is a copy the display
++			 * never sees. A DSB is what drains it.
++			 *
++			 * The readback below is the proof: if word0 of the destination is
++			 * non-zero after a frame that had non-zero pixels, the writes reach
++			 * memory and the problem is downstream. If it stays zero, the copy
++			 * itself is not landing.
++			 */
++			__asm__ volatile("dsb sy" ::: "memory");
++			copies_done++;
++			if ((copies_done % 500) == 1) {
++				volatile uint32_t *panel = (volatile uint32_t *)fPixels;
++				uint32_t first = 0, mid = 0;
++				if (h > 0 && w > 0) {
++					first = panel[(uint64_t)dy * (fRowBytes / 4) + dx];
++					mid = panel[(uint64_t)(dy + h / 2) * (fRowBytes / 4) + dx + w / 2];
++				}
++				IOLog("SWEET FB: copy %llu -> %dx%d at %d,%d dest0=%08x destmid=%08x\n",
++				    copies_done, w, h, dx, dy, first, mid);
++			}
+ 		}
+ 		s->release();
+ 	}
