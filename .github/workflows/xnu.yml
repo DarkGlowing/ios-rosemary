@@ -77,7 +77,9 @@ jobs:
         env:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee ../build.log
 
       - name: Package build tree for local compiles
         if: always()
@@ -132,6 +134,27 @@ jobs:
       # can be fetched by anyone, which lets the kernel be packed into a boot
       # image from a machine that has no credentials -- one download URL that
       # always points at the newest build.
+
+      # dxb applies the series one file at a time and carries on when one does
+      # not fit, printing "Skipping patch" into a log that needs a token to
+      # read. That is how a patch can be committed, build green, and still be
+      # absent from the kernel -- 0198 did exactly that. Report it from inside
+      # the build, and publish the source the kernel was really built from, so
+      # a patch written against the wrong base can be corrected instead of
+      # guessed at.
+      - name: Verify every patch landed
+        if: always()
+        run: |
+          mkdir -p out
+          {
+            echo "=== patches dxb skipped ==="
+            grep -nE "Skip|not apply|already applied" build.log || echo "(none)"
+            echo "=== source the kernel was built from ==="
+            sha256sum dxb/xnu/bsd/dev/rosemary_usbmsc.c || true
+            tar czf out/patched-usbmsc.tgz -C dxb/xnu bsd/dev/rosemary_usbmsc.c
+            ls -l out/patched-usbmsc.tgz
+          } 2>&1 | tee out/patch-check.txt
+
       - name: Publish kernel to the ci-kernel release
         if: always()
         env:
@@ -142,7 +165,8 @@ jobs:
             gh release create "$TAG" --title "CI kernels" \
               --notes "Rolling build of kernel.development.rosemary; overwritten by every run." >/dev/null
           if [ -f out/kernel.development.rosemary ]; then
-            gh release upload "$TAG" out/kernel.development.rosemary out/SHA256SUMS --clobber
+            gh release upload "$TAG" out/kernel.development.rosemary out/SHA256SUMS --clobber || true
+            gh release upload "$TAG" out/patch-check.txt out/patched-usbmsc.tgz --clobber || true
             gh release view "$TAG" --json assets \
               --jq '.assets[] | "\(.name) \(.size) bytes"'
           else
