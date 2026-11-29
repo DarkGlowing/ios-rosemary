@@ -1,0 +1,51 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -1010,6 +1010,40 @@
+  * power or heat. One line a minute of traffic tells them apart, and nothing
+  * else can.
+  */
++/*
++ * Sample the power path while the transfer is running.
++ *
++ * The theory that this bridge dies from a supply sag has never been tested --
++ * the PMIC has only ever been read inside recovery, i.e. after the failure.
++ * Every sample taken there reads the same values (11=xx 15=5c 1d=d2), because a
++ * dead device draws no current. The interesting moment is under load.
++ *
++ * These are the registers the driver already depends on for power control, so
++ * no new address is being guessed at: if any of them moves while the stick is
++ * being read, that is a measurement of the supply, not a hypothesis.
++ *
++ * Reading I2C from inside the I/O path is not free -- the bus is bit-banged on
++ * GPIO -- but a handful of byte reads once every five seconds is negligible
++ * against 131,000 transfers.
++ */
++static void usbmsc_pmic_sample(void) {
++ uint8_t r11=0,r15=0,r1d=0,r0a=0,r0b=0,r04=0;
++ (void)bb_rd8(0x34,0x11,&r11);
++ (void)bb_rd8(0x34,0x15,&r15);
++ (void)bb_rd8(0x34,0x1d,&r1d);
++ /*
++  * The charger's own status block. 0x0a and 0x0b are the ADC-backed voltage
++  * and current channels on this family, 0x04 the charging state. If they are
++  * not where expected they will simply read as a constant, which is itself
++  * informative -- a channel that never changes under load is not measuring.
++  */
++ (void)bb_rd8(0x34,0x04,&r04);
++ (void)bb_rd8(0x34,0x0a,&r0a);
++ (void)bb_rd8(0x34,0x0b,&r0b);
++ printf("usbmsc: PMIC 04=%02x 0a=%02x 0b=%02x 11=%02x 15=%02x 1d=%02x %s\n",
++     r04,r0a,r0b,r11,r15,r1d,sc.failed?"(after failure)":"");
++}
++
+ static void usbmsc_telemetry(void) {
+  uint64_t now=mach_absolute_time();
+  if(sc.tel_at==0){sc.tel_at=now;sc.tel_bytes=0;return;}
+@@ -1027,6 +1061,7 @@
+      (unsigned long long)((dB*1000000ull/(dt_ns?dt_ns:1))*1000ull/1024ull),
+      (unsigned long long)sc.xf_ok,
+      (unsigned long long)sc.xf_read,(unsigned long long)sc.xf_write);
++ usbmsc_pmic_sample();
+  sc.tel_at=now;sc.tel_bytes=bytes;
+ }
+ 
