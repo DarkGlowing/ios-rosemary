@@ -1,0 +1,123 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -153,6 +153,7 @@
+ 	uint32_t      fConsoleClearsLeft;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	uint32_t      fRowBytesForced;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+@@ -197,6 +198,13 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	/*
++	 * Members are not zeroed for us. fRowBytesForced decides whether the stride
++	 * from PE_Video is applied later, so an uninitialised value would randomly
++	 * keep whatever garbage fRowBytes happened to hold and fail the sanity check
++	 * below.
++	 */
++	fRowBytesForced = 0;
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+ #if defined(ROSEMARY)
+@@ -228,6 +236,26 @@
+ 		IOLog("SWEET FB: base address overridden: 0x%llx (boot args said 0x%llx)\n",
+ 		    (unsigned long long)force, (unsigned long long)fPhys);
+ 		fPhys = force;
++		/*
++		 * The stride has to travel with the address. The two candidates do
++		 * not share a layout -- 4320 for the SWEET constants, 4352 for
++		 * ROSEMARY per SWEET.h -- so pointing the driver at the other address
++		 * without changing the stride produces a sheared image that looks
++		 * exactly like a rendering bug.
++		 */
++		/*
++		 * fWidth and fRowBytes are still zero here -- they are filled from
++		 * the same PE_Video a few lines below -- so the checks and the log use
++		 * video.v_* rather than the members.
++		 */
++		uint32_t stride = 0;
++		if (PE_parse_boot_argn("rosemaryfbstride", &stride, sizeof(stride)) &&
++		    stride >= (uint32_t)video.v_width * 4) {
++			IOLog("SWEET FB: stride overridden: %u (boot args said %u)\n",
++			    stride, (unsigned)video.v_rowBytes);
++			fRowBytes = stride;
++			fRowBytesForced = 1;
++		}
+ 	}
+ 	int dual = 0;
+ 	if (PE_parse_boot_argn("rosemaryfbdual", &dual, sizeof(dual)) && dual != 0) {
+@@ -238,7 +266,13 @@
+ #endif
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+-	fRowBytes = (uint32_t)video.v_rowBytes;
++	/*
++	 * Keep a stride given on the command line: it belongs to the address that
++	 * was overridden, not to the PE_Video the shim described.
++	 */
++	if (!fRowBytesForced) {
++		fRowBytes = (uint32_t)video.v_rowBytes;
++	}
+ 	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+@@ -561,7 +595,14 @@
+ 			 */
+ 			__asm__ volatile("dsb sy" ::: "memory");
+ #if defined(ROSEMARY)
+-			if (sweet_fb_dual && sweet_fb_other != fPhys) {
++			/*
++			 * Bound the copy by the destination too, not only by the source.
++			 * dy comes from the compositor and is normally 0, but a negative or
++			 * stale value would push the first row past the end of the mapping
++			 * and panic again, so this is checked rather than assumed.
++			 */
++			if (sweet_fb_dual && sweet_fb_other != fPhys &&
++			    dy >= 0 && (uint32_t)dy + (uint32_t)h <= fHeight) {
+ 				/*
+ 				 * Map the second panel once. ml_io_map allocates kernel
+ 				 * address space every time it is called, so mapping per frame
+@@ -569,10 +610,39 @@
+ 				 * and this runs on every present.
+ 				 */
+ 				if (sweet_fb_other_va == 0) {
+-					sweet_fb_other_va = ml_io_map(sweet_fb_other, 0x200000);
++					/*
++					 * Map what the panel needs, not what seemed like enough.
++					 * 2 MiB was a fifth of it: stride 4352 x 2400 rows is
++					 * 10.4 MiB, so the first dual copy wrote four fifths of
++					 * its rows into unmapped kernel VA, and a store to
++					 * unmapped VA is a panic rather than an error.
++					 *
++					 * Rounded up to a page, with one extra row of slack.
++					 */
++					size_t need =
++					    (size_t)SWEET_FB_OTHER_STRIDE * (fHeight + 1);
++					/* Align to 16 KiB (the page size here) without
++					 * round_page, which is not guaranteed to be visible
++					 * from this file. */
++					need = (need + 0x3fffull) & ~(size_t)0x3fffull;
++					sweet_fb_other_va = ml_io_map(sweet_fb_other, need);
++					IOLog("SWEET FB: dual copy: mapped %zu bytes at 0x%llx -> va %p\n",
++					    need, (unsigned long long)sweet_fb_other,
++					    (void *)sweet_fb_other_va);
++					if (sweet_fb_other_va == 0) {
++						/* Fail once, clearly, and never copy into it. */
++						sweet_fb_dual = 0;
++						IOLog("SWEET FB: dual copy disabled: map failed\n");
++					}
+ 				}
+ 				vm_offset_t other = sweet_fb_other_va;
+ 				if (other != 0) {
++					if (copies_done == 0) {
++						IOLog("SWEET FB: first dual copy %dx%d at %d,%d -> %p (last byte %p)\n",
++						    w, h, dx, dy, (void *)other,
++						    (void *)(other + (uint64_t)(dy + h - 1) *
++						    SWEET_FB_OTHER_STRIDE + (uint64_t)w * 4));
++					}
+ 					for (int32_t y = 0; y < h; y++) {
+ 						memcpy((void *)(other + (uint64_t)(dy + y) * SWEET_FB_OTHER_STRIDE +
+ 						    (uint64_t)dx * 4),
