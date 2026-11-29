@@ -1,0 +1,291 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -97,7 +97,7 @@
+ 
+ struct usb_ring { uint32_t off, index, cycle; };
+ static struct {
+- vm_offset_t usb, op, rt, db, phy, ippc, infra, gpio, pool;
++ vm_offset_t usb, op, rt, db, phy, phy3, ippc, infra, gpio, pool;
+  uint64_t pa, sectors, base_lba;
+  uint32_t slot, port, speed, in, out, mpsi, mpso, iface, tag, blocksize, mps_ep0;
+  uint32_t ei, ec, maxslots;
+@@ -111,7 +111,8 @@
+   * and remember where and when the last good one was.
+   */
+  uint64_t xf_ok, xf_fail, last_ok_lba, last_ok_at, cur_lba;
+- uint32_t stale_events;
++ uint32_t stale_events, ep0_fail_cc, ep0_fail_rem;
++ bool ep0_failed;
+ } sc;
+ 
+ /*
+@@ -302,32 +303,13 @@
+ }
+ 
+ 
+-static int power_up_gap(uint32_t gap_us) {
+- printf("usbmsc: vbus start (gap %u us)\n", gap_us);
+- uint8_t c11=0,c1d=0,check=0;
+- bb_pins_init();
+- if(bb_rd8(0x34,0x11,&c11)||bb_rd8(0x34,0x1d,&c1d))return EIO;
+- if(bb_wr8(0x34,0x1d,c1d|0x80)||bb_wr8(0x34,0x15,0x5c)||
+-    bb_wr8(0x34,0x11,c11&~1u))return EIO;
+- /*
+-  * Length of the VBUS-off gap. 150 ms is what the boot path needed, but a
+-  * device that has just been through a stalled transfer does not come back
+-  * from that: recovery passes a much longer gap so the stick sees a real
+-  * detach and re-attach.
+-  */
+- udelay(gap_us);
+- if(bb_wr8(0x34,0x11,c11|1u))return EIO;
+- udelay(250000);
+- if(bb_rd8(0x34,0x11,&check)||!(check&1))return EIO;
+- if(bb_wr8(0x4e,0x1a,5)||bb_wr8(0x4e,4,0x10))return EIO;
+- wr(sc.infra,0xa8,(1u<<1)|(1u<<31));wr(sc.infra,0x84,1u<<8);
+- wr(sc.ippc,0,rd(sc.ippc,0)&~1u);wr(sc.ippc,4,rd(sc.ippc,4)&~1u);
+- /*
+-  * PHY bring-up, value for value from shim/usb.c usb_stage14(), which is
+-  * the only version of this sequence that has ever produced CCS on this
+-  * phone. The earlier, shorter one here cleared fewer DTM0/DCM1 bits and
+-  * terminated the U2 PHY in suspend.
+-  */
++/*
++ * Put the USB2 PHY into host mode and tell the IPPC the session is valid.
++ *
++ * Split out of power_up_gap so the VBUS recovery can bring the PHY back after
++ * restoring power without repeating the PMIC half of the sequence.
++ */
++static int usbmsc_phy_on(void) {
+  wr(sc.phy,0xb04,rd(sc.phy,0xb04)|(1u<<29));udelay(250);
+  uint32_t v=rd(sc.phy,0x368);
+  v&=~((3u<<30)|(1u<<26)|(1u<<24)|(1u<<23)|(1u<<21)|(1u<<20)|
+@@ -353,6 +335,29 @@
+  return 0;
+ }
+ 
++static int power_up_gap(uint32_t gap_us) {
++ printf("usbmsc: vbus start (gap %u us)\n", gap_us);
++ uint8_t c11=0,c1d=0,check=0;
++ bb_pins_init();
++ if(bb_rd8(0x34,0x11,&c11)||bb_rd8(0x34,0x1d,&c1d))return EIO;
++ if(bb_wr8(0x34,0x1d,c1d|0x80)||bb_wr8(0x34,0x15,0x5c)||
++    bb_wr8(0x34,0x11,c11&~1u))return EIO;
++ /*
++  * Length of the VBUS-off gap. 150 ms is what the boot path needed, but a
++  * device that has just been through a stalled transfer does not come back
++  * from that: recovery passes a much longer gap so the stick sees a real
++  * detach and re-attach.
++  */
++ udelay(gap_us);
++ if(bb_wr8(0x34,0x11,c11|1u))return EIO;
++ udelay(250000);
++ if(bb_rd8(0x34,0x11,&check)||!(check&1))return EIO;
++ if(bb_wr8(0x4e,0x1a,5)||bb_wr8(0x4e,4,0x10))return EIO;
++ wr(sc.infra,0xa8,(1u<<1)|(1u<<31));wr(sc.infra,0x84,1u<<8);
++ wr(sc.ippc,0,rd(sc.ippc,0)&~1u);wr(sc.ippc,4,rd(sc.ippc,4)&~1u);
++ return usbmsc_phy_on();
++}
++
+ static int power_up(void) {
+  return power_up_gap(150000);
+ }
+@@ -512,10 +517,34 @@
+     * second failed I/O -- "intermediate cc=4 dci=1" in the k77..k85 logs. It
+     * is counted, printed once with its full contents, and skipped.
+     */
+-   if((v[2]>>24)!=1&&sc.stale_events<8) {
+-    sc.stale_events++;
+-    printf("usbmsc: stale event: %s (cc=%u) dci=%u ev=%08x %08x %08x %08x\n",
+-        usbmsc_cc_name(v[2]>>24),v[2]>>24,dci,v[0],v[1],v[2],v[3]);
++   /*
++    * An event for another TRB is normally harmless -- a late completion, or a
++    * leftover from recovery. But when it carries an ERROR and belongs to the
++    * endpoint this call is using, it is the answer, not noise.
++    *
++    * k87 hid its root cause exactly here:
++    *
++    *   stale event: Transaction Error (cc=4) dci=1 ev=... 04000008 01018000
++    *
++    * dword2 04000008 is completion code 4 with 8 bytes remaining: the SETUP
++    * stage of a control transfer was never accepted by the device. The driver
++    * dropped it, waited out the budget for the status TRB and reported a
++    * timeout, so the log looks like a bulk problem when in fact the device had
++    * stopped answering control requests altogether.
++    */
++   if((v[2]>>24)!=1) {
++    if((((v[3]>>16)&31)==dci)&&dci==1) {
++     sc.ep0_failed=true;
++     sc.ep0_fail_cc=v[2]>>24;
++     sc.ep0_fail_rem=v[2]&0xffffff;
++    }
++    if(sc.stale_events<8) {
++     sc.stale_events++;
++     printf("usbmsc: stale event: %s (cc=%u) dci=%u rem=%u ev=%08x %08x %08x %08x%s\n",
++         usbmsc_cc_name(v[2]>>24),v[2]>>24,dci,v[2]&0xffffff,
++         v[0],v[1],v[2],v[3],
++         ((((v[3]>>16)&31)==dci)&&dci==1)?" [EP0 -- control transfer failed]":"");
++    }
+    }
+    continue;
+   }
+@@ -606,10 +635,23 @@
+  printf("usbmsc: DWC3 wrapper probe: gctl wrote %08x read %08x -> %s\n",
+      g0|(1u<<8),g1,have_wrapper?"present":"absent");
+  if(!have_wrapper) {
+-  /* Look for the ID register where it should be, and report what is there. */
+-  for(uint32_t o=0xc100;o<0xc140;o+=4) {
++  /*
++   * The GS registers are not where the DWC3 model puts them, so find them.
++   *
++   * The usb node of this phone's device tree covers <0x11200000 0x10000>; the
++   * scan walks that and the u3_phy block at <0x11210000 0x1000>, printing only
++   * what answers. GSNPSID is the landmark -- 0x5533xxxx is a Synopsys ID and
++   * nothing else in this range looks like one. One boot with this scan beats
++   * any further guessing about the register window.
++   */
++  printf("usbmsc: scanning for DWC3 registers\n");
++  for(uint32_t o=0xc000;o<0xd000;o+=16) {
+    uint32_t v=rd(sc.usb,o);
+-   if(v)printf("usbmsc: wrapper+%03x = %08x\n",o,v);
++   if(v)printf("usbmsc: scan usb+%05x = %08x\n",o,v);
++  }
++  for(uint32_t o=0;o<0x1000&&sc.phy3;o+=16) {
++   uint32_t v=rd(sc.phy3,o);
++   if(v)printf("usbmsc: scan u3phy+%03x = %08x\n",o,v);
+   }
+  }
+  if(have_wrapper) {
+@@ -747,8 +789,16 @@
+  push(&sc.ep0,setup,8,(2u<<10)|(1u<<6)|(length?(3u<<16):0));
+  if(length)push(&sc.ep0,phys(DATA),length,(3u<<10)|(1u<<16)|(1u<<2));
+  uint64_t p=push(&sc.ep0,0,0,(4u<<10)|(1u<<5)|(length?0:(1u<<16)));
++ sc.ep0_failed=false;
+  wr(sc.db,sc.slot*4,1);int err=event(32,p,1,e);
+  if(length)sync_dma(DATA,length);
++ if(err&&sc.ep0_failed) {
++  /* The transfer did fail and the controller already said how; report that
++   * instead of the timeout an 8-byte SETUP rejection used to look like. */
++  printf("usbmsc: control iface=%u req=%02x failed: %s (cc=%u) rem=%u\n",
++      index,req,usbmsc_cc_name(sc.ep0_fail_cc),sc.ep0_fail_cc,sc.ep0_fail_rem);
++  return EIO;
++ }
+  return err;
+ }
+ /*
+@@ -1143,6 +1193,70 @@
+  * the device on EP0 and reconfigures the endpoints, and it never writes to
+  * PORTSC.
+  */
++/*
++ * Cut VBUS, wait, restore it, and prove each step happened.
++ *
++ * A power cycle that silently does nothing is worse than none: it looks like
++ * the device refused to come back when in fact it was never switched off. The
++ * PMIC register is read back after every write, and the port is watched for the
++ * disconnect and the reconnect, with the timings in the log.
++ */
++static int usbmsc_vbus_recover(void) {
++ uint32_t o=port_reg();
++ uint8_t v=0,chk=0;
++
++ if(bb_rd8(0x34,0x11,&v))return EIO;
++ if(bb_wr8(0x34,0x11,v&~1u))return EIO;
++ if(bb_rd8(0x34,0x11,&chk))return EIO;
++ printf("usbmsc: VBUS off: pmic[0x11]=%02x%s\n",chk,(chk&1u)?" (STILL ON)":" (off)");
++ if(chk&1u)return EIO;
++
++ /* Wait for the controller to see the disconnect: that, not the register
++  * write, is the proof that the device lost power. */
++ bool gone=false;uint32_t t_gone=0;
++ for(uint32_t t=0;t<100;t++) {
++  if(!(rd(sc.op,o)&PORTSC_CCS)){gone=true;t_gone=t*10;break;}
++  udelay(10000);
++ }
++ printf("usbmsc: VBUS off: port %s after %u ms (portsc=%08x)\n",
++     gone?"dropped":"did NOT drop",t_gone,rd(sc.op,o));
++ /* Not fatal: if the port never reports the disconnect, that means the rail
++  * was not actually cut, which is worth knowing -- but the reconnect check
++  * below decides whether the device is usable again either way. */
++
++ udelay(400000);                        /* 400 ms with no power at all */
++
++ if(bb_wr8(0x34,0x11,v|1u))return EIO;
++ udelay(200000);                        /* let the rail come up */
++ if(bb_rd8(0x34,0x11,&chk))return EIO;
++ printf("usbmsc: VBUS on: pmic[0x11]=%02x%s\n",chk,(chk&1u)?"":" (STILL OFF)");
++ if(!(chk&1u))return EIO;
++
++ if(usbmsc_phy_on())return EIO;
++
++ /* Wait for the device to come back, clearing the change bits as they show. */
++ bool back=false;uint32_t waited=0;
++ for(uint32_t t=0;t<500;t++) {
++  uint32_t ps=rd(sc.op,o);
++  if(ps&(PORTSC_CSC|PORTSC_PRC))wr(sc.op,o,PORTSC_PP|PORTSC_CSC|PORTSC_PRC);
++  if((ps&PORTSC_CCS)&&(ps&PORTSC_PED)){back=true;waited=t*10;break;}
++  udelay(10000);
++ }
++ /*
++  * The controller enables a freshly connected USB2 device by itself, so a
++  * missing PED here is unusual -- but this is a new attach, so one port reset
++  * is the correct remedy (unlike in the middle of a live session, where a
++  * reset is what loses the device).
++  */
++ if(!back&&(rd(sc.op,o)&PORTSC_CCS)) {
++  printf("usbmsc: VBUS on: connected but not enabled, one port reset\n");
++  if(usbmsc_port_reset()==0){back=true;}
++ }
++ printf("usbmsc: VBUS on: device %s after %u ms (portsc=%08x)\n",
++     back?"back":"did NOT return",waited,rd(sc.op,o));
++ return back?0:ENODEV;
++}
++
+ static int usbmsc_reattach_once(void) {
+  (void)command(10,0,sc.slot<<24,NULL);          /* Disable Slot, best effort */
+  udelay(5000);
+@@ -1221,6 +1335,35 @@
+   * What is left, if the slot cannot be re-established, is to say so and let
+   * the next I/O try again.
+   */
++ /*
++  * The device has stopped answering, so give it a real power cycle and
++  * re-address it.
++  *
++  * k87 is unambiguous about the shape of this failure: 131,555 transfers went
++  * through, then the device refused the SETUP stage of a control transfer
++  * (8 bytes remaining, Transaction Error) and accepted nothing afterwards,
++  * while the port kept reporting CCS=1 PED=1 U0. Reset Endpoint on the halted
++  * bulk pipe succeeded and changed nothing. An enumerated device on a healthy
++  * port that ignores control requests is a device that has locked up, and the
++  * only thing that revives one is losing VBUS.
++  *
++  * This is not 0189/0191 repeated: those cycled power and then let
++  * start_controller() run HCRST, which is what lost the port for good. Here
++  * only VBUS is cycled, and the device is re-enumerated without touching the
++  * controller.
++  */
++ if(err) {
++  printf("usbmsc: device not answering, cycling VBUS\n");
++  int cyc=usbmsc_vbus_recover();
++  printf("usbmsc: VBUS recovery -> %d\n",cyc);
++  if(cyc==0) {
++   err=usbmsc_reattach();
++   if(!err)err=usbmsc_test();
++   usbmsc_diag_dump(err?"vbus recovery failed":"vbus recovery ok");
++   printf("usbmsc: after VBUS cycle -> %d\n",err);
++  }
++ }
++
+  usbmsc_in_recovering=false;
+  if(err) {
+   sc.failed=true;
+@@ -1780,6 +1923,9 @@
+   */
+  sc.usb=ml_io_map(0x11200000,0x10000);sc.ippc=sc.usb?sc.usb+0x3e00:0;
+  sc.phy=ml_io_map(0x11e40000,0x10000);sc.infra=ml_io_map(0x10001000,0x1000);
++ /* The u3_phy node of the device tree: <0x11210000 0x1000>. Mapped so the
++  * register scan covers it. */
++ sc.phy3=ml_io_map(0x11210000,0x1000);
+  sc.gpio=ml_io_map(0x10005000,0x1000);
+  if(!sc.usb||!sc.ippc||!sc.phy||!sc.infra||!sc.gpio){err=ENOMEM;goto out;}
+  printf("usbmsc: mmio mapped\n");
