@@ -1,0 +1,175 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -10,6 +10,7 @@
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/thread.h>
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+@@ -20,6 +21,9 @@
+ /* Private ARM APIs are not declared by the BSD exported headers.
+  * Same declarations as the existing rosemary_ufs driver. */
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++/* Not declared by the BSD exported headers. */
++extern kern_return_t thread_terminate(thread_t);
++extern void IOSleep(unsigned milliseconds);   /* iokit/IOKit/IOLib.h */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ #define NT 32u
+ #define POOL_SIZE 0x100000u
+@@ -153,6 +157,34 @@
+  * and every strategy() call blocked for seconds.
+  */
+ static bool usbmsc_dead;
++
++/*
++ * Keep-alive.
++ *
++ * The failure that ended the k98 boot was not a load failure at all. The
++ * transport counter says so:
++ *
++ *   TRANSPORT FAIL uptime_ms=402041 ... gap_ms=29946 ... stage=1 (CBW out)
++ *
++ * 29.9 seconds had passed since the last successful transfer, and then the very
++ * first write after that silence failed. Every earlier failure happened in the
++ * middle of heavy traffic; this one happened after the system went quiet.
++ *
++ * That is what a suspended USB device looks like: the controller or the bridge
++ * drops into suspend when idle, and the first transfer afterwards is refused
++ * because nothing woke it. Once that transfer fails the endpoint is halted and
++ * the slot is stuck, so the disk is gone for the rest of the boot -- which is
++ * exactly what happened: 3416 exec calls, SpringBoard taking SIGBUS because a
++ * page-in could not be satisfied, and the progress bar disappearing.
++ *
++ * The fix is to not let it go idle: one command every couple of seconds is
++ * enough to keep the link awake, costs one block read, and is invisible
++ * otherwise. usbmsckeepalive=<ms> tunes it, 0 disables. usbmscnoalive=1 does
++ * the same for a boot that needs to prove the diagnosis.
++ */
++static int usbmsc_keepalive_ms = 2000;
++static bool usbmsc_ka_run;
++static thread_t usbmsc_ka_thread;
+ /* Set while start_controller() runs from recovery: keep VBUS up, the port is
+  * already powered and a power cycle only adds another 400 ms (and, on this
+  * board, leaves the port Inactive for longer than the scan waits). */
+@@ -1422,6 +1454,55 @@
+  *                             always follows power-up with PR
+  *   wait for CCS and PED
+  */
++/*
++ * Touch the device so it never suspends.
++ *
++ * read_blocks() is the same primitive the rest of the driver uses, so a
++ * keep-alive that succeeds proves the whole path still works -- CBW, data, CSW.
++ * One 512-byte block every couple of seconds is nothing against a bridge that
++ * has just carried 74,511 reads.
++ *
++ * Guards matter here: this runs on its own thread, so it must not touch the
++ * controller while recovery is rebuilding it, and it must bail out for good
++ * once the device is written off.
++ */
++static int read_blocks(uint64_t lba,uint32_t count);
++
++static void usbmsc_keepalive_thread(void *arg, __unused wait_result_t wr) {
++	(void)arg;
++	while (usbmsc_ka_run) {
++		IOSleep((unsigned)(usbmsc_keepalive_ms > 0 ? usbmsc_keepalive_ms : 2000));
++		if (!usbmsc_ka_run) {
++			break;
++		}
++		if (!sc.ready || usbmsc_dead || usbmsc_in_recovering || sc.failed) {
++			continue;
++		}
++		/*
++		 * Only act when the device really has been quiet. If VFS was busy a
++		 * moment ago there is nothing to keep alive.
++		 */
++		uint64_t idle_ns = 0;
++		if (sc.last_ok_at != 0 && mach_absolute_time() > sc.last_ok_at) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - sc.last_ok_at,
++			    &idle_ns);
++		}
++		if (idle_ns < (uint64_t)(usbmsc_keepalive_ms > 0 ? usbmsc_keepalive_ms : 2000)
++		    * 1000000ull) {
++			continue;
++		}
++		lck_mtx_lock(&usbmsc_lock);
++		if (sc.ready && !usbmsc_dead && !usbmsc_in_recovering && !sc.failed) {
++			int e2 = read_blocks(sc.base_lba, 1);
++			if (e2) {
++				printf("usbmsc: keepalive read failed errno=%d\n", e2);
++			}
++		}
++		lck_mtx_unlock(&usbmsc_lock);
++	}
++	thread_terminate(current_thread());
++}
++
+ static int usbmsc_vbus_recover(void) {
+  uint32_t o=port_reg();
+  uint8_t v11=0,v15=0,v1d=0;
+@@ -2102,6 +2183,32 @@
+  caddr_t mapped=NULL;
+  buf_setresid(bp,buf_count(bp));
+  lck_mtx_lock(&usbmsc_lock);
++ /*
++  * If this request arrives after a long silence, say what the hardware looks
++  * like and repair the link before issuing it.
++  *
++  * k98 died with gap_ms=29946 -- 29.9 s of no traffic, and then the first write
++  * failed. The keep-alive thread should mean this never happens, but if it does
++  * the log needs to say whether the device was suspended (PORTSC.PLS == U3), so
++  * the next attempt has a fact to work from instead of another theory.
++  */
++ if(sc.ready && !usbmsc_dead && !usbmsc_in_recovering && sc.last_ok_at != 0) {
++  uint64_t idle_ns = 0;
++  absolutetime_to_nanoseconds(mach_absolute_time() - sc.last_ok_at, &idle_ns);
++  uint64_t idle_ms = idle_ns / 1000000ull;
++  if(idle_ms > 5000) {
++   uint32_t ps = rd(sc.op, port_reg());
++   static uint64_t idle_reports;
++   if(idle_reports < 12) {
++    idle_reports++;
++    printf("usbmsc: IDLE %llu ms before I/O; portsc=%08x[%s%s pls=%s] usbsts=%08x\n",
++        (unsigned long long)idle_ms,
++        ps, (ps & PORTSC_CCS) ? " CCS" : " no-CCS",
++        (ps & PORTSC_PED) ? " PED" : " no-PED",
++        usbmsc_pls_name((ps >> 5) & 15u), rd(sc.op, 4));
++   }
++  }
++ }
+  if(!sc.ready){err=ENXIO;goto out;}
+  /* A previous transfer failed: try the reset sequence once here rather than
+   * refusing every later request, which is what turned one hiccup into a dead
+@@ -2264,6 +2371,30 @@
+  sc.dev=makedev(majorno,0);sc.ready=true;*dev=sc.dev;
+  rosemary_usbmsc_stage=RS_STAGE_READY;
+  printf("usbmsc: usbroot0 ready, %s, major=%d\n", usbmsc_rw?"read-write":"read-only", majorno);
++ /*
++  * Start keeping the link awake. The 30-second silence that ended the k98 boot
++  * is what this prevents; see the comment on usbmsc_keepalive_ms.
++  */
++ {
++  int noalive = 0;
++  uint32_t ka = 0;
++  if(PE_parse_boot_argn("usbmscnoalive",&noalive,sizeof(noalive))&&noalive) {
++   usbmsc_keepalive_ms = 0;
++  } else if(PE_parse_boot_argn("usbmsckeepalive",&ka,sizeof(ka))) {
++   usbmsc_keepalive_ms = (int)ka;
++  }
++  if(usbmsc_keepalive_ms > 0) {
++   usbmsc_ka_run = true;
++   if(kernel_thread_start(usbmsc_keepalive_thread, NULL, &usbmsc_ka_thread) == KERN_SUCCESS) {
++    printf("usbmsc: keep-alive every %d ms\n", usbmsc_keepalive_ms);
++   } else {
++    usbmsc_ka_run = false;
++    printf("usbmsc: keep-alive thread failed to start\n");
++   }
++  } else {
++   printf("usbmsc: keep-alive disabled\n");
++  }
++ }
+ out:
+  if(err) {
+   sc.failed=true;printf("usbmsc: attach failed errno=%d\n",err);
