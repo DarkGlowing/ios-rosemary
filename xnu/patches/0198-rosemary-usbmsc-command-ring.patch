@@ -1,0 +1,170 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -93,7 +93,7 @@
+  uint32_t ei, ec, maxslots;
+  struct usb_ring cmd, ep0, bin, bout;
+  dev_t dev;
+- bool ready, failed;
++ bool ready, failed, transport_error;
+ } sc;
+ 
+ /*
+@@ -582,17 +582,7 @@
+  return 0;
+ }
+ 
+-/*
+- * The PHY and controller settings that a link-level failure depends on, in one
+- * line, so the state before the first error can be compared with the state at
+- * the error. Registers are from the DWC3 programming model: 0xc200 GUSB2PHYCFG,
+- * 0xc700 DCTL, 0xc704 DCTL second word, 0xc110 GCTL.
+- */
+-static void usbmsc_phy_dump(const char *why) {
+- printf("usbmsc: PHY %s gctl=%08x phycfg=%08x dctl=%08x gsts=%08x portsc=%08x\n",
+-     why,rd(sc.usb,0xc110),rd(sc.usb,0xc200),rd(sc.usb,0xc700),
+-     rd(sc.usb,0xc118),rd(sc.op,port_reg()));
+-}
++static void usbmsc_diag_dump(const char *why);
+ 
+ static void usbmsc_phy_dump(const char *why) {
+  printf("usbmsc: PHY %s gctl=%08x phycfg=%08x dctl=%08x gsts=%08x portsc=%08x\n",
+@@ -606,7 +596,6 @@
+  printf("usbmsc: controller ready\n");
+  err=usbmsc_attach();
+  if(!err)usbmsc_diag_dump("after attach");
+- if(!err)usbmsc_phy_dump("after attach");
+  return err;
+ }
+ static int bulk(bool in,uint32_t off,uint32_t size,uint32_t *actual) {
+@@ -808,6 +797,40 @@
+  * the device on EP0 and reconfigures the endpoints, and it never writes to
+  * PORTSC.
+  */
++/*
++ * Bring the command ring back to life.
++ *
++ * k81 finally showed what the completion code 4 on the COMMAND ring means. The
++ * CRCR read back 0000000000000008, at boot and at the failure alike: bit 3 is
++ * CA, Command Abort. Once CA is latched the ring runs nothing, which is why
++ * every command after the first transaction error answered cc=4 -- Disable
++ * Slot, Reset Endpoint and Set TR Dequeue equally -- while PORTSC kept reading
++ * CCS=1 PED=1 U0 and the device stayed enumerated. Earlier patches kept trying
++ * to fix states above a ring that was not moving at all.
++ *
++ * The spec's sequence (5.4.5) is: set CA to abort, set CS to stop, then write
++ * the ring address with RCS=1 to start it again from its first TRB. Everything
++ * that was queued is discarded, so the caller must rebuild the rings and
++ * re-issue the command, which is exactly what recovery does.
++ */
++static int usbmsc_cmd_ring_reset(void) {
++ uint64_t crcr=phys(CMD)|1u;
++ wr64(sc.op,0x18,crcr|(1u<<2));                 /* CA: abort */
++ for(uint32_t t=0;t<50;t++) {
++  if(!(rd(sc.op,0x18)&(1u<<2)))break;
++  udelay(1000);
++ }
++ wr64(sc.op,0x18,crcr|(1u<<4));                 /* CS: stop */
++ for(uint32_t t=0;t<50;t++) {
++  if(!(rd(sc.op,0x18)&(1u<<4)))break;
++  udelay(1000);
++ }
++ wr64(sc.op,0x18,crcr);                         /* RCS: run from the start */
++ udelay(1000);
++ init_ring(&sc.cmd,CMD);
++ return 0;
++}
++
+ static int usbmsc_reattach(void) {
+  (void)command(10,0,sc.slot<<24,NULL);          /* Disable Slot, best effort */
+  udelay(5000);
+@@ -838,6 +861,8 @@
+  }
+  usbmsc_recover_attempts++;
+  usbmsc_in_recovering = true;
++ /* Whatever happens below, the command ring has to run first. */
++ (void)usbmsc_cmd_ring_reset();
+  sc.failed=false;                 /* bot() and control() refuse while set */
+  sc.tag=0;                        /* BOT tags restart from a known point */
+ 
+@@ -908,15 +933,16 @@
+  if(le32(csw+8))goto transport_fail;
+  return 0;
+ transport_fail:
+- sc.failed=true;
+- /* "err=5 bytes=16384" does not say which of the three stages broke, nor
+-  * whether the data stage was a read or a write, and those answer different
+-  * questions: CBW/CSW failures are the transport, a data failure is the
+-  * device stalling a specific command. */
++ /*
++  * Do NOT recover from here. Recovery used to run inside bot(), which set
++  * sc.failed before scsi() could look at it -- so the retry that 0197 added
++  * never executed once, and a single lost CBW still ended the boot. bot()
++  * reports the failure and leaves the decision to the caller.
++  */
+  printf("usbmsc: BOT transport stopped tag=%u stage=%u%s err=%d bytes=%u done=%u csw=%08x\n",
+      tag,stage,stage==2?(in?" in":" out"):"",err,length,done,le32(csw));
+  usbmsc_diag_dump("transport error");
+- (void)usbmsc_recover();
++ sc.transport_error=true;
+  return err?err:EIO;
+ }
+ /*
+@@ -955,17 +981,30 @@
+  }
+  for(unsigned attempt=0;attempt<3;attempt++) {
+   int err=bot(cdb,cdblen,length,in);
+-  /*
+-   * A single Transaction Error used to end the boot: bot() clears sc.failed
+-   * only if recovery works, and recovery cannot work once the command ring
+-   * starts answering with the same error. Retry the command itself first --
+-   * one CRC error on one CBW is not a dead device, and the driver has no other
+-   * way to find out that the link is fine again. Only a second consecutive
+-   * failure goes to recovery.
+-   */
+-  if(err==EIO&&!sc.failed)continue;
+-  if(!err||sc.failed)return err;
+- 
++  if(!err)return 0;
++  if(sc.failed)return err;
++  if(sc.transport_error) {
++   /*
++    * A transport-level failure leaves the actioning endpoint halted. The
++    * spec's repair is Reset Endpoint followed by Set TR Dequeue, both of
++    * which need a working command ring -- so revive the ring first, then the
++    * endpoint, then try the same command again. Between those steps the
++    * failure has cost no state: nothing was written to the device's medium.
++    */
++   sc.transport_error=false;
++   printf("usbmsc: transport retry %u, reviving the command ring\n",attempt+1);
++   (void)usbmsc_cmd_ring_reset();
++   init_ring(&sc.ep0,EP0);init_ring(&sc.bin,BIN);init_ring(&sc.bout,BOUT);
++   sc.tag=0;
++   if(usbmsc_reset_endpoint(1)==0) {
++    (void)usbmsc_set_dequeue(1,EP0);
++    if(sc.in){init_ring(&sc.bin,BIN);(void)usbmsc_reset_endpoint(sc.in);(void)usbmsc_set_dequeue(sc.in,BIN);}
++    if(sc.out){init_ring(&sc.bout,BOUT);(void)usbmsc_reset_endpoint(sc.out);(void)usbmsc_set_dequeue(sc.out,BOUT);}
++   }
++   udelay(20000);
++   continue;
++  }
++
+   /* REQUEST SENSE is always an IN transfer. */
+   uint8_t sense[6]={3,0,0,0,18,0};
+   err=bot(sense,6,18,true);if(err)return err;
+@@ -988,6 +1027,16 @@
+   if(key!=6 && !(key==2&&asc==4&&ascq==1))return EIO;
+   udelay(200000);
+  }
++ /*
++  * Three consecutive transport failures: now it is worth rebuilding the
++  * device. This is the only place recovery runs, so it runs once per real
++  * outage rather than once per lost packet.
++  */
++ if(!usbmsc_dead) {
++  (void)usbmsc_cmd_ring_reset();
++  sc.failed=true;
++  if(usbmsc_recover())return EIO;
++ }
+  return EIO;
+ }
+ static int read_blocks(uint64_t lba,uint32_t count) {
