@@ -4,7 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 CC=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
-CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
+# -DROSEMARY is not optional here. board.h picks its constants from it, and
+# without it the shim hands the kernel FB_BASE 0x9c000000 / stride 4320 -- the
+# SWEET panel -- while this phone scans out 0x7bd20000 / 4352. Every iOS frame
+# is then copied into memory nothing reads: the screen keeps the kernel console
+# text and the GUI never appears. That cost eleven builds to find, so it is
+# defined here rather than left as a build-time habit.
+CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra -DROSEMARY"
 mkdir -p out
 for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o
