@@ -1,0 +1,70 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -348,10 +348,23 @@
+ 	}
+ }
+ 
++/*
++ * How many swaps reach the panel, and how many layers are thrown away.
++ *
++ * The old logging stopped after the first 16 presents, so a boot that had
++ * performed 9,000 swaps and a boot that had performed 16 looked identical in
++ * the log. This counts every one and prints a line every 500th with the layer
++ * mask: if the mask stops naming any layer, the compositor is calling present
++ * with nothing to show, and that becomes visible instead of inferred.
++ */
++static uint64_t sweet_fb_present_count;
++static uint64_t sweet_fb_skipped_total;
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	uint32_t layers_skipped = 0;
+ 
+ 
+ 	if (!fConsolePaused) {
+@@ -361,6 +374,22 @@
+ 			/* Not PE_initialize_console(kPEDisableScreen): its console switch
+ 			 * writes the read-only-late cons_ops_index and panics. */
+ 			sweet_console_muted = 1;
++			/*
++			 * Muting only stops the NEXT writes; whatever the console already
++			 * drew stays in panel memory forever. That is exactly what a
++			 * sweetfb_noconsole=1 boot looked like: kernel text on screen that
++			 * had stopped scrolling, with no way to tell whether iOS was
++			 * drawing underneath it. Clear the panel once, so the screen shows
++			 * either the GUI or honest black.
++			 */
++			for (uint32_t y = 0; y < fHeight; y++) {
++				volatile uint32_t *row =
++				    (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++				for (uint32_t x = 0; x < fWidth; x++) {
++					row[x] = 0;
++				}
++			}
++			IOLog("SWEET FB: console muted, panel cleared\n");
+ 		}
+ 	}
+ 
+@@ -373,6 +402,7 @@
+ 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
+ 
+ 		if (!(mask & (1u << layer)) || id == 0) {
++			layers_skipped++;
+ 			continue;
+ 		}
+ 		SweetSurface *s = sweet_surface_copy(id);
+@@ -454,6 +484,12 @@
+ 		}
+ 		s->release();
+ 	}
++	sweet_fb_present_count++;
++	sweet_fb_skipped_total += layers_skipped;
++	if ((sweet_fb_present_count % 500) == 0) {
++		IOLog("SWEET FB: present %llu mask %08x layers_skipped %u total %llu\n",
++		    sweet_fb_present_count, mask, layers_skipped, sweet_fb_skipped_total);
++	}
+ }
+ 
+ bool
