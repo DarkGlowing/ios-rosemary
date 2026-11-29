@@ -1,0 +1,51 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -588,14 +588,37 @@
+   * reads 0 changes nothing and hides the fact that the PHY was never
+   * configured -- the honest thing is to skip it and say so.
+   */
+- bool have_wrapper=(rd(sc.usb,0xc120)&0xffff0000u)==0x55330000u;
++ /*
++  * Whether the wrapper answers is decided by writing to it and reading back,
++  * not by GSNPSID.
++  *
++  * 0206 assumed a zero GSNPSID means the block is not there. k86 disproves
++  * that: GCTL reads 0x00000100 -- exactly the DsblSusp bit 0204 set -- so the
++  * writes land while GSNPSID still reads zero. On this SoC the ID register is
++  * evidently not at 0xc120 (or is gated), which says nothing about the rest of
++  * the block. Probing with a reversible write is the only honest test.
++  */
++ uint32_t g0=rd(sc.usb,0xc110);
++ wr(sc.usb,0xc110,g0|(1u<<8));
++ uint32_t g1=rd(sc.usb,0xc110);
++ wr(sc.usb,0xc110,g0);
++ bool have_wrapper=(g1&(1u<<8))!=0;
++ printf("usbmsc: DWC3 wrapper probe: gctl wrote %08x read %08x -> %s\n",
++     g0|(1u<<8),g1,have_wrapper?"present":"absent");
++ if(!have_wrapper) {
++  /* Look for the ID register where it should be, and report what is there. */
++  for(uint32_t o=0xc100;o<0xc140;o+=4) {
++   uint32_t v=rd(sc.usb,o);
++   if(v)printf("usbmsc: wrapper+%03x = %08x\n",o,v);
++  }
++ }
+  if(have_wrapper) {
+   uint32_t phycfg=rd(sc.usb,0xc200);
+   phycfg&=~(1u<<31);         /* PHYSoftRst = 0 */
+   phycfg&=~(1u<<6);          /* SUSPHY     = 0: no auto-suspend */
+   wr(sc.usb,0xc200,phycfg);udelay(1000);
+  } else {
+-  printf("usbmsc: no DWC3 wrapper at 0x11200000 (gsnpsid=0), PHY settings not touched\n");
++  printf("usbmsc: wrapper does not answer, PHY settings not touched\n");
+  }
+  /*
+   * GCTL.CoreSoftReset must be clear before the controller is started;
+@@ -802,7 +825,7 @@
+ static void usbmsc_phy_dump(const char *why) {
+  uint32_t id=rd(sc.usb,0xc120);
+  printf("usbmsc: DWC3 %s gsnpsid=%08x%s guid=%08x gctl=%08x[prtcapdir=%u] gsts=%08x\n",
+-     why,id,(id&0xffff0000u)==0x55330000u?"":" (NOT a DWC3 id -- register window wrong)",
++     why,id,(id==0?" (id register reads 0 -- GSNPSID not at 0xc120 on this SoC)":""),
+      rd(sc.usb,0xc128),rd(sc.usb,0xc110),(rd(sc.usb,0xc110)>>12)&3u,rd(sc.usb,0xc118));
+  printf("usbmsc: DWC3 %s phycfg0=%08x phycfg1=%08x dctl=%08x devten=%08x\n",
+      why,rd(sc.usb,0xc200),rd(sc.usb,0xc204),rd(sc.usb,0xc700),rd(sc.usb,0xc708));

@@ -1,0 +1,124 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -472,7 +472,16 @@
+ /* Wait for exact command/transfer pointer. Ignore port-status notifications.
+  * Event entries are not cleared; consumer cycle toggles at end of segment. */
+ static int event(uint32_t type,uint64_t ptr,uint32_t dci,uint32_t result[4]) {
+- for(uint32_t elapsed=0;elapsed<4000000;elapsed+=10) {
++ /*
++  * Budget for one transfer or command.
++  *
++  * This was 4 s. Every failed transfer therefore cost four seconds of boot
++  * time, and launchd measured those seconds against its own job deadlines --
++  * which is part of why one transport error turned into a cascade. A 16 KiB
++  * bulk transfer on high speed takes about a millisecond; half a second is
++  * already three orders of magnitude of slack.
++  */
++ for(uint32_t elapsed=0;elapsed<500000;elapsed+=10) {
+   uint32_t off=EVT+sc.ei*16;
+   sync_dma(off,16);
+   volatile uint32_t *e=(volatile uint32_t *)mem(off);
+@@ -1111,7 +1120,7 @@
+  * the device on EP0 and reconfigures the endpoints, and it never writes to
+  * PORTSC.
+  */
+-static int usbmsc_reattach(void) {
++static int usbmsc_reattach_once(void) {
+  (void)command(10,0,sc.slot<<24,NULL);          /* Disable Slot, best effort */
+  udelay(5000);
+  sc.in=0;sc.out=0;sc.mpsi=0;sc.mpso=0;sc.iface=0;
+@@ -1121,6 +1130,31 @@
+  return err;
+ }
+ 
++/*
++ * Try the re-enumeration a few times before giving up on the round.
++ *
++ * k86's reattach failed on its very first command (Disable Slot answered
++ * Transaction Error), which is the behaviour of a controller that has just
++ * been through a failed transfer: it needs a moment to settle. Three attempts
++ * 100 ms apart cost half a second and turn "one unlucky command" into a
++ * success, instead of a dead root.
++ */
++static int usbmsc_reattach(void) {
++ int err=EIO;
++ for(unsigned i=0;i<3&&err;i++) {
++  /* Before re-addressing, make the device drop whatever BOT command it thinks
++   * is still outstanding; a stale CBW makes it stall the next one. */
++  if(i&&usbmsc_ep_state(1)==1u) {
++   int e2=control(0x21,0xff,0,sc.iface,0);
++   printf("usbmsc: pre-reattach BOT reset -> %d\n",e2);
++  }
++  err=usbmsc_reattach_once();
++  printf("usbmsc: reattach attempt %u -> %d\n",i+1,err);
++  if(err)udelay(100000);
++ }
++ return err;
++}
++
+ static int usbmsc_recover(void) {
+  if(usbmsc_in_recovering)return EIO;
+  printf("usbmsc: recovering BOT state (attempt %d)\n", usbmsc_recover_attempts + 1);
+@@ -1151,32 +1185,41 @@
+  printf("usbmsc: reattach -> %d\n",err);
+ 
+  /*
+-  * Stage 2: rebuild the controller and the device from scratch, the sequence
+-  * that has worked at every cold boot. Only reached if the endpoints could not
+-  * be repaired, which by then means the slot itself is gone.
++  * No controller restart.
++  *
++  * It was the last escalation stage and it never once helped: k78, k79 and k86
++  * all end the same way -- start_controller() resets the controller, PORTSC
++  * comes back 000002a0 (CCS=0, no device) and the scan answers ENODEV. The
++  * port keeps reporting CCS=1 PED=1 U0 while connected, and HCRST is what
++  * loses it. Removing the stage is not a loss: it is the removal of the only
++  * step in recovery that is guaranteed to destroy the device it is trying to
++  * save.
++  *
++  * What is left, if the slot cannot be re-established, is to say so and let
++  * the next I/O try again.
+   */
+- if(err) {
+-  printf("usbmsc: reattach could not rebuild the device, restarting the controller\n");
+-  usbmsc_skip_power=false;         /* let start_controller() cycle VBUS */
+-  int r=start_controller();
+-  if(r) {
+-   printf("usbmsc: controller restart failed (%d)\n",r);
+-  } else {
+-   err=usbmsc_attach();
+-   if(!err)err=usbmsc_test();
+-   usbmsc_diag_dump(err?"restart failed":"restart ok");
+-   printf("usbmsc: controller restart -> %d\n",err);
+-  }
+- }
+-
+  usbmsc_in_recovering=false;
+  if(err) {
+   sc.failed=true;
+-  if(!usbmsc_dead) {
+-   printf("usbmsc: %d recovery attempts failed, device disabled until reboot\n",
+-       usbmsc_recover_attempts);
++  /*
++   * A failed recovery used to disable the device until reboot, on the first
++   * try. k86 is the counterexample: 128,210 transfers went through, then one
++   * transaction error, then one failed recovery -- and the root filesystem was
++   * gone for the rest of the boot, which is where the 400 I/O errors and 200
++   * crashed processes come from. A transport that has just carried 128,210
++   * transfers is not dead; it hit a glitch and the repair happened to miss.
++   * Four consecutive failures are allowed before the device is written off.
++   */
++  if(usbmsc_recover_attempts>=USBMSC_RECOVER_MAX) {
++   if(!usbmsc_dead) {
++    printf("usbmsc: %d consecutive recovery failures, device disabled until reboot\n",
++        usbmsc_recover_attempts);
++   }
++   usbmsc_dead=true;
++  } else {
++   printf("usbmsc: recovery failed (%d of %d), device kept for the next I/O\n",
++       usbmsc_recover_attempts,USBMSC_RECOVER_MAX);
+   }
+-  usbmsc_dead=true;
+   return EIO;
+  }
+  sc.failed=false;
