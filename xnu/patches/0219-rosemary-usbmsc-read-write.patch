@@ -1,0 +1,59 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -111,6 +111,17 @@
+   * and remember where and when the last good one was.
+   */
+  uint64_t xf_ok, xf_fail, last_ok_lba, last_ok_at, cur_lba;
++ /*
++  * Reads and writes counted apart.
++  *
++  * The open question is whether this bridge dies from the volume of traffic or
++  * from writes specifically -- an Innostor IS917 runs its flash translation
++  * layer and garbage collection out of a small SRAM, and those run on writes.
++  * Until k90 the driver could not tell the two apart: it counted transfers as
++  * one number. Every failure so far happened on a read (dci=3), but whether any
++  * writes had preceded it was invisible.
++  */
++ uint64_t xf_read, xf_write;
+  uint32_t stale_events, ep0_fail_cc, ep0_fail_rem;
+  bool ep0_failed;
+ } sc;
+@@ -958,6 +969,7 @@
+  if(remaining>size)return EIO;
+  *actual=size-remaining;
+  sc.xf_ok++;
++ if(in)sc.xf_read++;else sc.xf_write++;
+  sc.last_ok_lba=sc.cur_lba;
+  sc.last_ok_at=mach_absolute_time();
+  return 0;
+@@ -1328,8 +1340,15 @@
+   * Without this the port reset below runs on a port that has nothing attached
+   * yet, which is exactly how the earlier attempts wasted their one chance.
+   */
++ /*
++  * Five seconds, not one. An Innostor bridge has to rebuild its address
++  * translation tables from NAND after every cold start, and on a stick with
++  * scattered writes that takes noticeably longer than a second. One second of
++  * patience was being spent, then the port was reset with nothing attached --
++  * which is how the previous attempts turned a slow start into a lost device.
++  */
+  bool seen=false;uint32_t t_seen=0;
+- for(uint32_t t=0;t<100;t++) {
++ for(uint32_t t=0;t<500;t++) {
+   uint32_t q=rd(sc.op,o);
+   if(q&(PORTSC_CSC|PORTSC_PRC))wr(sc.op,o,PORTSC_PP|PORTSC_CSC|PORTSC_PRC);
+   if(q&PORTSC_CCS){seen=true;t_seen=t*10;break;}
+@@ -1579,9 +1598,11 @@
+     */
+    uint64_t up_ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&up_ns);
+-   printf("usbmsc: TRANSPORT FAIL uptime_ms=%llu ok=%llu fail=%llu last_ok_lba=%llu now_lba=%llu gap_ms=%llu failed_dci=%u stage=%u (%s)\n",
++   printf("usbmsc: TRANSPORT FAIL uptime_ms=%llu ok=%llu (read=%llu write=%llu) fail=%llu last_ok_lba=%llu now_lba=%llu gap_ms=%llu failed_dci=%u stage=%u (%s)\n",
+        (unsigned long long)(up_ns/1000000ull),
+-      (unsigned long long)sc.xf_ok,(unsigned long long)sc.xf_fail,
++       (unsigned long long)sc.xf_ok,
++       (unsigned long long)sc.xf_read,(unsigned long long)sc.xf_write,
++      (unsigned long long)sc.xf_fail,
+       (unsigned long long)sc.last_ok_lba,(unsigned long long)sc.cur_lba,
+       (unsigned long long)dt_ms,fdci,stage,
+       stage==1?"CBW out":(stage==2?(in?"data in":"data out"):"CSW in"));
