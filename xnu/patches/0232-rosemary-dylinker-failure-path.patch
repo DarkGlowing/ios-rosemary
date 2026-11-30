@@ -1,0 +1,22 @@
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -3758,6 +3758,19 @@
+ 	NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | LOCKLEAF, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
+ 
+ 	if ((error = namei(ndp)) != 0) {
++#if defined(ROSEMARY)
++		/* bsd/kern/kern_exec.c: which step of activation failed, on what path. */
++		extern void rosemary_exec_fail(const char *what, const char *stage, const char *path, int error);
++
++		/*
++		 * This is the only thing below exec_activate_image's name lookup
++		 * that can report ENOENT, and it reported it as a bare "error=2".
++		 * The path here is an LC_LOAD_DYLINKER (normally /usr/lib/dyld), not
++		 * the binary being started, so without it the two are
++		 * indistinguishable in the log.
++		 */
++		rosemary_exec_fail("dylinker", "dylinker_namei", path, error);
++#endif
+ 		if (error == ENOENT) {
+ 			error = LOAD_ENOENT;
+ 		} else {

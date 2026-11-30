@@ -1,0 +1,137 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2141,6 +2141,58 @@
+  *	<ex_imgact>:???			[anything an imgact can return]
+  *	EDEADLK				Process is being terminated
+  */
++#if defined(ROSEMARY)
++/*
++ * Which step of the activation failed, and on which file.
++ *
++ * The old line said only "error=2", and ENOENT has exactly one producer below
++ * the name lookup: get_macho_vnode() cannot resolve the LC_LOAD_DYLINKER path,
++ * which on iOS is /usr/lib/dyld. A failing name lookup of the binary itself is
++ * silent (it jumps to bad_notrans), so an error=2 with no path told us nothing
++ * about which of the two had happened, or for which program. Both are logged
++ * now, with the path, for the first few dozen failures only: launchd retries a
++ * broken job forever, and 1092 identical lines in one boot is not more
++ * informative than 48.
++ */
++#define ROSEMARY_EXEC_FAIL_LOG_MAX 48
++static int rosemary_exec_fail_logged;
++
++/*
++ * stage is passed in, not kept in a file-scope variable: with eight CPUs
++ * several execs are in flight at once, and a shared "current stage" would
++ * report another process's step as often as this one's.
++ */
++void
++rosemary_exec_fail(const char *what, const char *stage, const char *path, int error)
++{
++	static uint32_t suppressed;
++
++	if (rosemary_exec_fail_logged >= ROSEMARY_EXEC_FAIL_LOG_MAX) {
++		/*
++		 * Keep counting after the cap: a boot that ends with 1092 of these is
++		 * telling us a job is stuck in a retry loop, and one line every 256
++		 * still fits in the ring while showing that the loop is still going
++		 * and how fast.
++		 */
++		suppressed++;
++		if ((suppressed % 256) == 0) {
++			printf("ROSEMARY EXEC: %u more failures suppressed, last %s err=%d path=%s\n",
++			    suppressed, what, error, path ? path : "(none)");
++		}
++		return;
++	}
++	rosemary_exec_fail_logged++;
++	{
++		char name[32];
++
++		proc_selfname(name, sizeof(name));
++		printf("ROSEMARY EXEC: fail %s stage=%s err=%d path=%s pid=%d proc=%s\n",
++		    what, stage, error, path ? path : "(none)",
++		    proc_pid(current_proc()), name);
++	}
++}
++#endif /* ROSEMARY */
++
+ static int
+ exec_activate_image(struct image_params *imgp)
+ {
+@@ -2152,6 +2204,9 @@
+ 	int i;
+ 	int itercount = 0;
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
++#if defined(ROSEMARY)
++	const char *stage = "start";   /* stack: one per activation */
++#endif
+ 
+ 	/*
+ 	 * For exec, the translock needs to be taken on old proc and not
+@@ -2170,6 +2225,9 @@
+ 	if (error) {
+ 		goto bad_notrans;
+ 	}
++#if defined(ROSEMARY)
++	stage = "save_path";
++#endif
+ 
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);
+@@ -2180,11 +2238,17 @@
+ 	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
+ 
+ again:
++#if defined(ROSEMARY)
++	stage = "namei";
++#endif
+ 	error = namei(ndp);
+ 	if (error) {
+ 		if (error == ERESTART) {
+ 			error = EINTR;
+ 		}
++#if defined(ROSEMARY)
++		rosemary_exec_fail("path", stage, excpath, error);
++#endif
+ 		goto bad_notrans;
+ 	}
+ 	imgp->ip_ndp = ndp;     /* successful namei(); call nameidone() later */
+@@ -2209,6 +2273,9 @@
+ 		goto bad_notrans;
+ 	}
+ 
++#if defined(ROSEMARY)
++	stage = "permissions";
++#endif
+ 	error = exec_check_permissions(imgp);
+ 	if (error) {
+ 		goto bad;
+@@ -2220,6 +2287,9 @@
+ 		*imgp->ip_origvattr = *imgp->ip_vattr;
+ 	}
+ 
++#if defined(ROSEMARY)
++	stage = "read_header";
++#endif
+ 	error = vn_rdwr(UIO_READ, imgp->ip_vp, imgp->ip_vdata, PAGE_SIZE, 0,
+ 	    UIO_SYSSPACE, IO_NODELOCKED,
+ 	    vfs_context_ucred(imgp->ip_vfs_context),
+@@ -2239,6 +2309,9 @@
+ 		goto bad;
+ 	}
+ 	error = -1;
++#if defined(ROSEMARY)
++	stage = "imgact";
++#endif
+ 	for (i = 0; error == -1 && execsw[i].ex_imgact != NULL; i++) {
+ 		error = (*execsw[i].ex_imgact)(imgp);
+ 
+@@ -2318,6 +2391,7 @@
+ 	if (error) {
+ 		printf("ROSEMARY EXEC: exec_activate_image error=%d flags=0x%x\n",
+ 		    error, imgp->ip_flags);
++		rosemary_exec_fail("activate", stage, excpath, error);
+ 	}
+ #endif
+ 	proc_transend(p, 0);
