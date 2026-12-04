@@ -12,17 +12,17 @@
 - * which is both true and cheaper than another keep-alive loop. The list is
 + * Returning ENXIO makes launchd treat the device as missing (no baseband/SEP/BT),
 + * which stops retries; ENOENT made it retry forever. The list is
-  * fixed on purpose: a boot argument that takes a list cannot be parsed from the
-  * 608-byte command line without inventing a quoting scheme, and rosemarynoexec=0
-  * turns the whole thing off if a name has to be brought back.
+   * fixed on purpose: a boot argument that takes a list cannot be parsed from the
+   * 608-byte command line without inventing a quoting scheme, and rosemarynoexec=0
+   * turns the whole thing off if a name has to be brought back.
 @@ -6299,7 +6299,7 @@ static int
- 				 * the first few dozen prove the block works; the rest only fill the ring.
- 				 */
- 				if (rosemary_exec_refused < 32) {
- 					rosemary_exec_refused++;
- 					printf("ROSEMARY EXEC: refused %s (cannot run on this hardware)\n", nm);
- 				}
- 				vnode_putname(nm);
--				return ENOENT;
-+				return ENXIO;
+ 			 * the first few dozen prove the block works; the rest only fill the ring.
+ 			 */
+ 			if (rosemary_exec_refused < 32) {
+ 				rosemary_exec_refused++;
+ 				printf("ROSEMARY EXEC: refused %s (cannot run on this hardware)\n", nm);
+ 			}
+ 			vnode_putname(nm);
+-			return ENOENT;
++			return ENXIO;
  			}
