@@ -1,0 +1,123 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -40,6 +40,8 @@
+ extern "C" void sweet_early_disable(void);   /* osfmk/arm64/sweet_early.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" void rosemary_cpu_stat(void);
++extern "C" void rosemary_fb_counters(uint64_t *swaps, uint64_t *presents,
++    uint64_t *copies);
+ 
+ #if defined(ROSEMARY)
+ /*
+@@ -428,6 +430,22 @@
+ 	 */
+ 	if ((count % 1800) == 0) {
+ 		rosemary_cpu_stat();
++		/*
++		 * Frame counters, on the same clock.
++		 *
++		 * k108 logged two presents and then silence for ten minutes, and the
++		 * log could not say whether backboardd had stopped presenting (a static
++		 * screen) or the timer had died. These three numbers answer that: swaps
++		 * counts submissions from the compositor, presents counts vsync rounds
++		 * that had something new, copies counts frames actually written.
++		 */
++		{
++			uint64_t sw = 0, pr = 0, cp = 0;
++			rosemary_fb_counters(&sw, &pr, &cp);
++			IOLog("SWEET FB: frames vsync=%llu swaps=%llu presents=%llu copies=%llu\n",
++			    (unsigned long long)count, (unsigned long long)sw,
++			    (unsigned long long)pr, (unsigned long long)cp);
++		}
+ 	}
+ #endif
+ 	uint64_t values[6] = {
+@@ -540,6 +558,18 @@
+ 
+ static uint64_t sweet_fb_skipped_total;
+ 
++/*
++ * Frame counters for the periodic line in vsyncFired. They live in this file,
++ * next to the code that increments them.
++ */
++extern "C" void
++rosemary_fb_counters(uint64_t *swaps, uint64_t *presents, uint64_t *copies)
++{
++	*swaps = sweet_fb_swap_count;
++	*presents = sweet_fb_present_count;
++	*copies = copies_done;
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+@@ -581,6 +611,39 @@
+ 		}
+ 	}
+ 
++	/*
++	 * The console clears go BEFORE the layers, not after.
++	 *
++	 * They used to run at the end of present(), and on k108 that produced a
++	 * black screen: the first frame was copied into the panel and then wiped
++	 * by the clear that followed it in the same call. With backboardd
++	 * presenting only twice, nothing ever drew over the wipe. Clearing first
++	 * keeps the panel dark only until the frame of this very present lands
++	 * on top of it, which is what the clear was ever meant to do.
++	 */
++	/*
++	 * Clear the panel a handful of times over the first presents and flush the
++	 * PoC each time, so neither the console's writeback nor a late redraw can
++	 * put the old text back. Cheap enough at boot: 10 MiB per clear, six times.
++	 */
++	if (fConsoleClearsLeft > 0) {
++		/* The panel no longer holds what the fingerprints describe. */
++		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++			sweet_fb_fp_valid[i] = false;
++		}
++		for (uint32_t y = 0; y < fHeight; y++) {
++			volatile uint32_t *row =
++			    (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++			for (uint32_t x = 0; x < fWidth; x++) {
++				row[x] = 0;
++			}
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)fPixels,
++		    (size_t)fHeight * fRowBytes);
++		fConsoleClearsLeft--;
++		IOLog("SWEET FB: panel cleared, %u left, word0=%08x\n",
++		    fConsoleClearsLeft, *(volatile uint32_t *)fPixels);
++	}
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -785,29 +848,6 @@
+ 		}
+ 		s->release();
+ 	}
+-	/*
+-	 * Clear the panel a handful of times over the first presents and flush the
+-	 * PoC each time, so neither the console's writeback nor a late redraw can
+-	 * put the old text back. Cheap enough at boot: 10 MiB per clear, six times.
+-	 */
+-	if (fConsoleClearsLeft > 0) {
+-		/* The panel no longer holds what the fingerprints describe. */
+-		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+-			sweet_fb_fp_valid[i] = false;
+-		}
+-		for (uint32_t y = 0; y < fHeight; y++) {
+-			volatile uint32_t *row =
+-			    (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+-			for (uint32_t x = 0; x < fWidth; x++) {
+-				row[x] = 0;
+-			}
+-		}
+-		FlushPoC_DcacheRegion((vm_offset_t)fPixels,
+-		    (size_t)fHeight * fRowBytes);
+-		fConsoleClearsLeft--;
+-		IOLog("SWEET FB: panel cleared, %u left, word0=%08x\n",
+-		    fConsoleClearsLeft, *(volatile uint32_t *)fPixels);
+-	}
+ 	sweet_fb_present_count++;
+ 	sweet_fb_skipped_total += layers_skipped;
+ 	if (sweet_fb_time && (sweet_fb_present_count % 100) == 0) {
