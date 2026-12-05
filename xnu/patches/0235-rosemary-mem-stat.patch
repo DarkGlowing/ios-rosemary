@@ -1,0 +1,120 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7998,6 +7998,7 @@
+ 	pid_t        pid;
+ 	uint64_t     total;
+ 	int          pct;
++	uint64_t     resident;
+ 	proc_name_t  name;
+ };
+ 
+@@ -8005,7 +8006,9 @@
+ static int      rosemary_cpu_prev_n;
+ static uint64_t rosemary_cpu_prev_time;
+ 
+-extern unsigned int vm_page_free_count;   /* osfmk/vm/vm_page.h */
++extern unsigned int vm_page_free_count;     /* osfmk/vm/vm_page.h */
++extern unsigned int vm_page_wire_count;     /* wired: kernel, DMA, page tables */
++extern unsigned int vm_page_active_count;
+ 
+ void
+ rosemary_cpu_stat(void)
+@@ -8033,6 +8036,7 @@
+ 		cur[ncur].pid = p->p_pid;
+ 		cur[ncur].total = 0;
+ 		cur[ncur].pct = 0;
++		cur[ncur].resident = 0;
+ 		strlcpy(cur[ncur].name, p->p_name, sizeof(cur[ncur].name));
+ 		ncur++;
+ 	}
+@@ -8058,6 +8062,19 @@
+ 
+ 		total = ti.total_user + ti.total_system;
+ 		cur[i].total = total;
++		{
++			task_basic_info_64_data_t bi;
++			mach_msg_type_number_t bcnt = TASK_BASIC_INFO_64_COUNT;
++			proc_t pr2 = proc_find(cur[i].pid);
++
++			if (pr2 != PROC_NULL) {
++				if (task_info(proc_task(pr2), TASK_BASIC_INFO_64,
++				    (task_info_t)&bi, &bcnt) == KERN_SUCCESS) {
++					cur[i].resident = (uint64_t)bi.resident_size;
++				}
++				proc_rele(pr2);
++			}
++		}
+ 		for (int k = 0; k < rosemary_cpu_prev_n; k++) {
+ 			if (rosemary_cpu_prev[k].pid == cur[i].pid && dt != 0 &&
+ 			    total >= rosemary_cpu_prev[k].total) {
+@@ -8074,8 +8091,9 @@
+ 	}
+ 	rosemary_cpu_prev_n = ncur;
+ 
+-	printf("ROSEMARY STAT: procs=%d cpu=%d%% free_pages=%u top:", nproc, total_pct,
+-	    vm_page_free_count);
++	printf("ROSEMARY STAT: procs=%d cpu=%d%% free_pages=%u wire=%u active=%u top:",
++	    nproc, total_pct, vm_page_free_count, vm_page_wire_count,
++	    vm_page_active_count);
+ 	for (int slot = 0; slot < ROSEMARY_CPU_TOP_MAX; slot++) {
+ 		int best = -1;
+ 
+@@ -8094,5 +8112,34 @@
+ 		cur[best].pct = -1;	/* consumed */
+ 	}
+ 	printf("\n");
++
++	/*
++	 * Resident memory per process.
++	 *
++	 * free_pages fell from 2.78 GiB to 1.26 GiB during the first two minutes
++	 * of a boot that then stopped making progress. Whether that is 145 normal
++	 * userland processes or one runaway allocation decides the next step, and
++	 * the total alone cannot tell them apart.
++	 */
++	printf("ROSEMARY MEM: top:");
++	for (int slot = 0; slot < ROSEMARY_CPU_TOP_MAX; slot++) {
++		int best = -1;
++
++		for (int i = 0; i < ncur; i++) {
++			if (cur[i].resident == 0) {
++				continue;
++			}
++			if (best < 0 || cur[i].resident > cur[best].resident) {
++				best = i;
++			}
++		}
++		if (best < 0) {
++			break;
++		}
++		printf(" %s/%d=%lluMB", cur[best].name, cur[best].pid,
++		    (unsigned long long)(cur[best].resident >> 20));
++		cur[best].resident = 0;	/* consumed */
++	}
++	printf("\n");
+ }
+ #endif /* ROSEMARY */
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -410,6 +410,21 @@
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
++#if defined(ROSEMARY)
++	/*
++	 * CPU and memory sample every ~30 s of vsync (the timer runs at 60 Hz).
++	 *
++	 * The exec-driven sample in bsd/kern/kern_exec.c stops exactly when the
++	 * boot stops starting processes, which is the moment worth looking at: a
++	 * boot that sat for eleven minutes logged eight samples and then nothing.
++	 * This timer keeps ticking while everything else is stuck, so the sample
++	 * arrives during the stall rather than around it.
++	 */
++	if ((count % 1800) == 0) {
++		extern "C" void rosemary_cpu_stat(void);
++		rosemary_cpu_stat();
++	}
++#endif
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
