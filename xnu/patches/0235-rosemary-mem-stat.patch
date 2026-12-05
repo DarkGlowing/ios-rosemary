@@ -96,7 +96,15 @@
  #endif /* ROSEMARY */
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -410,6 +410,21 @@
+@@ -39,6 +39,7 @@
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_early_disable(void);   /* osfmk/arm64/sweet_early.c */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" void rosemary_cpu_stat(void);
+ 
+ #if defined(ROSEMARY)
+ /*
+@@ -410,6 +411,25 @@
  	AppleCLCD *fb = (AppleCLCD *)owner;
  	uint64_t now = mach_absolute_time();
  	uint64_t count = ++fb->fVsyncCount;
@@ -109,9 +117,13 @@
 +	 * boot that sat for eleven minutes logged eight samples and then nothing.
 +	 * This timer keeps ticking while everything else is stuck, so the sample
 +	 * arrives during the stall rather than around it.
++	 *
++	 * The declaration is at file scope: a linkage specification is only
++	 * allowed in namespace scope, so `extern "C"` inside a function body is
++	 * an error ("expected unqualified-id") and the call below would have no
++	 * declaration at all.
 +	 */
 +	if ((count % 1800) == 0) {
-+		extern "C" void rosemary_cpu_stat(void);
 +		rosemary_cpu_stat();
 +	}
 +#endif
