@@ -1,0 +1,27 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -2390,6 +2390,24 @@
+  rosemary_usbmsc_stage=RS_STAGE_READY;
+  printf("usbmsc: usbroot0 ready, %s, major=%d\n", usbmsc_rw?"read-write":"read-only", majorno);
+  /*
++  * Start the peripherals that the UFS path starts (bsd/dev/rosemary_ufs.c),
++  * at the same point and for the same reason: they need the root to exist.
++  *
++  * Booting from USB never runs rosemary_ufs_init(), so rosemary_touch_init(),
++  * rosemary_keys_init() and rosemary_rtc_init() were never called at all: the
++  * HID services existed (SweetHID publishes them) and backboardd opened them,
++  * but nothing ever fed them events. That is a lock screen you cannot swipe
++  * and a power button that does nothing, with no error anywhere.
++  */
++ {
++  extern void rosemary_rtc_init(void);
++  extern void rosemary_keys_init(void);
++  extern void rosemary_touch_init(void);
++  rosemary_rtc_init();
++  rosemary_keys_init();
++  rosemary_touch_init();
++ }
++ /*
+   * Start keeping the link awake. The 30-second silence that ended the k98 boot
+   * is what this prevents; see the comment on usbmsc_keepalive_ms.
+   */
