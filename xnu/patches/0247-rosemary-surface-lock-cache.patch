@@ -1,0 +1,41 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -939,6 +939,23 @@
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	/*
++	 * Locking is what makes the processor see what the GPU wrote.
++	 *
++	 * The Mali does not snoop the processor's caches and this port does not map surfaces uncached, so
++	 * until the lines are invalidated the processor keeps reading whatever it read last: for a surface
++	 * the GPU renders into, that is the zeroes it was created with. The window server's icons are
++	 * exactly that case -- it hands back a surface it filled by drawing into it, the GL shim adds up the
++	 * memory to decide whether it changed, sees the same zeroes every frame and never uploads it. The
++	 * result is a home screen of labels without icons.
++	 *
++	 * FlushPoC_DcacheRegion is clean and invalidate to the point of coherency (osfmk/arm64/caches_asm.s),
++	 * so it serves both directions: the same call on unlock makes what the processor wrote visible to
++	 * the GPU. Bounded, because a lock on a huge surface should not stall the boot path.
++	 */
++	if (s->memory != NULL && s->allocSize != 0 && s->allocSize <= (64ull << 20)) {
++		FlushPoC_DcacheRegion((vm_offset_t)s->memory->getBytesNoCopy(), s->allocSize);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+@@ -952,8 +969,12 @@
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
+-	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+-	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
++	bool wrote = !((uintptr_t)options & kIOSurfaceLockReadOnly);
++
++	if (wrote && s->memory != NULL && s->allocSize != 0 && s->allocSize <= (64ull << 20)) {
++		FlushPoC_DcacheRegion((vm_offset_t)s->memory->getBytesNoCopy(), s->allocSize);
++	}
++	IOReturn ret = sweet_surface_seed_out(s, seedOut, wrote);
+ 	s->release();
+ 	return ret;
+ }

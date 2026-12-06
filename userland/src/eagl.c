@@ -741,11 +741,23 @@ surface_changed(struct eagl *e, struct image *image)
 		return false;
 	}
 	image->looked = e->frames + 1;
+	/*
+	 * Lock it first: the surface may have been drawn into by the GPU, and until the processor's lines of
+	 * it are invalidated the memory reads as the zeroes the surface was created with. That is how the
+	 * window server's icons stayed invisible: the sum never changed, so they were uploaded once, empty,
+	 * and never again. The kernel invalidates on lock (SweetSurface.cpp, trapLock) because this port
+	 * does not map surfaces uncached.
+	 */
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
+		return false;
+	}
+	base = IOSurfaceGetBaseAddress(surface);
 	for (size_t at = 0; at + 8 <= size; at += 8) {
 		memcpy(&word, base + at, 8);
 		sum = (sum ^ word) * 0x9e3779b97f4a7c15ull;
 		sum ^= sum >> 29;
 	}
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
 	if (sum == image->sum) {
 		return false;
 	}
