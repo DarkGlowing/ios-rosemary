@@ -1,0 +1,34 @@
+--- a/bsd/dev/rosemary_mali.c
++++ b/bsd/dev/rosemary_mali.c
+@@ -512,6 +512,31 @@
+ 	}
+ 	if (raw == done_bit) {
+ 		rm_jobs_done++;
++		/*
++		 * Where a frame's time goes, every 500 jobs.
++		 *
++		 * The window server asks for about 45 jobs a frame and waits about 20 ms for
++		 * them, which is either the GPU really taking that long (a low clock, most
++		 * likely: the MFG mux is left where the bootloader put it) or this driver
++		 * spending it around the job (cache cleaning, the worker's wake-up, the
++		 * poll). Those two need different fixes, and the counters that tell them
++		 * apart have existed all along (kern.rosemary.mali_job_ns and friends) but
++		 * nothing on the phone can read a sysctl -- there is no shell there. So
++		 * print them.
++		 *
++		 * avg job: the GPU from doorbell to completion interrupt status;
++		 * avg flush: the processor cache cleaning the worker does before it.
++		 */
++		if ((rm_jobs_done % 500) == 0) {
++			printf("ROSEMARY GPU: %u jobs, avg %llu us, max %llu us; flush %llu calls, avg %llu us, %llu MB; %u failed\n",
++			    rm_jobs_done,
++			    (unsigned long long)(rm_job_ns / rm_jobs_done / 1000ull),
++			    (unsigned long long)(rm_job_max_ns / 1000ull),
++			    (unsigned long long)rm_flush_calls,
++			    (unsigned long long)(rm_flush_calls ? rm_flush_ns / rm_flush_calls / 1000ull : 0),
++			    (unsigned long long)(rm_flush_bytes >> 20),
++			    rm_jobs_failed);
++		}
+ 	} else {
+ 		uint64_t fa = rm_rd(RM_AS0 + RM_AS_FAULTADDR_LO) | ((uint64_t)rm_rd(RM_AS0 + RM_AS_FAULTADDR_HI) << 32);
+ 
