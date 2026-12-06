@@ -170,11 +170,13 @@ static long eagl_missing(void *context, unsigned offset);
  */
 static int dump_wanted;
 static int dumped;
+static int dump_late;                   /* gldump_late=N: also dump small surfaces seen at frame N or later */
+static int dumped_late;
 
 static void say(const char *format, ...);
 
 static void
-dump_surface(IOSurfaceRef surface, const char *why)
+dump_surface(IOSurfaceRef surface, const char *why, int frame)
 {
 	char path[80];
 	FILE *f, *log;
@@ -182,8 +184,11 @@ dump_surface(IOSurfaceRef surface, const char *why)
 	size_t row, id = IOSurfaceGetID(surface);
 	int w = (int)IOSurfaceGetWidth(surface), h = (int)IOSurfaceGetHeight(surface);
 	size_t set[4] = { 0, 0, 0, 0 };
+	bool first = dumped < dump_wanted && dump_wanted != 0;
+	bool late = dump_late != 0 && frame >= dump_late && w > 0 && w <= 512 && h > 0 && h <= 512 &&
+	    dumped_late < 12;
 
-	if (dump_wanted == 0 || dumped >= dump_wanted || w <= 0 || h <= 0 || w > 2048 || h > 2048) {
+	if ((!first && !late) || w <= 0 || h <= 0 || w > 2048 || h > 2048) {
 		return;
 	}
 	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
@@ -192,7 +197,11 @@ dump_surface(IOSurfaceRef surface, const char *why)
 	}
 	base = IOSurfaceGetBaseAddress(surface);
 	row = IOSurfaceGetBytesPerRow(surface);
-	snprintf(path, sizeof(path), "/var/tmp/gldump-%zu.ppm", id);
+	if (late) {
+		snprintf(path, sizeof(path), "/var/tmp/gllate-%d-%zu.ppm", frame, id);
+	} else {
+		snprintf(path, sizeof(path), "/var/tmp/gldump-%zu.ppm", id);
+	}
 	f = base != NULL ? fopen(path, "wb") : NULL;
 	if (f != NULL) {
 		fprintf(f, "P6\n%d %d\n255\n", w, h);
@@ -214,13 +223,17 @@ dump_surface(IOSurfaceRef surface, const char *why)
 	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
 	log = fopen("/var/tmp/gldump.txt", "a");
 	if (log != NULL) {
-		fprintf(log, "%s: surface %zu %dx%d, %zu bytes a row, pixels %#x: first row not zero %zu %zu %zu %zu\n",
-		    why, id, w, h, row, (unsigned)IOSurfaceGetPixelFormat(surface), set[0], set[1], set[2], set[3]);
+		fprintf(log, "%s: surface %zu %dx%d at frame %d, %zu bytes a row, pixels %#x: first row not zero %zu %zu %zu %zu\n",
+		    why, id, w, h, frame, row, (unsigned)IOSurfaceGetPixelFormat(surface), set[0], set[1], set[2], set[3]);
 		fclose(log);
 	}
-	dumped++;
-	say("redwood-gl: gldump: %s surface %zu %dx%d -> %s (first row not zero %zu %zu %zu %zu)\n",
-	    why, id, w, h, path, set[0], set[1], set[2], set[3]);
+	if (late) {
+		dumped_late++;
+	} else {
+		dumped++;
+	}
+	say("redwood-gl: gldump: %s surface %zu %dx%d at frame %d -> %s (first row not zero %zu %zu %zu %zu)\n",
+	    why, id, w, h, frame, path, set[0], set[1], set[2], set[3]);
 }
 
 static void
@@ -4000,7 +4013,7 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 		    height, plane, invert ? ", inverted" : "");
 	}
 	image->wrapped = IOSurfaceGetPixelFormat(surface) == 0;
-	dump_surface(surface, "shown");
+	dump_surface(surface, "shown", (int)e->frames);
 	began = now_us();
 	if (!surface_shared(e, image)) {
 		surface_changed(e, image);              /* (what it adds up to now) */
@@ -4227,6 +4240,9 @@ install(void)
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		if ((argument = strstr(arguments, "gldump=")) != NULL) {
 			dump_wanted = (int)strtoul(argument + 7, NULL, 10);
+		}
+		if ((argument = strstr(arguments, "gldump_late=")) != NULL) {
+			dump_late = (int)strtoul(argument + 12, NULL, 10);
 		}
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
