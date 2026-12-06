@@ -15,6 +15,15 @@ jobs:
         with:
           name: mesa-ios
           path: out/
+      - name: Say what was built
+        # The install script picks these up by name (userland/install-gpu.sh);
+        # the hashes in the log are what the phone should be running.
+        run: |
+          ls -l out/
+          for f in out/libOSMesa*.dylib out/libredwood-gl.dylib; do
+            [ -f "$f" ] && shasum -a 256 "$f"
+          done
+          exit 0
       - name: Build logs
         if: always()
         uses: actions/upload-artifact@v4
