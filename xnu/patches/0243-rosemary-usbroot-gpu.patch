@@ -1,0 +1,29 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -2472,6 +2472,26 @@
+   rosemary_touch_init();
+  }
+  /*
++  * And the GPU, for exactly the same reason.
++  *
++  * rosemary_gpu_probe() had one caller as well, in rosemary_ufs_init()
++  * (bsd/dev/rosemary_ufs.c), so a USB root never ran it: no MFG domain was
++  * powered, the Mali was never reset, RosemaryMali was never registered, and
++  * the panfrost userland in /redwood/lib found no RedwoodMali service and fell
++  * back to drawing the UI with the processor. k118 with rosemarygpu=5 logged
++  * neither "ROSEMARY GPU: mode" nor "RedwoodMali: request", which is this
++  * call missing and nothing else.
++  *
++  * The probe parses rosemarygpu itself, so it costs one line when the argument
++  * is absent: mode 0 does nothing, mode 1 only reports what the SPM says, and
++  * 2..5 power the domains on (5 hands the GPU to rosemary_mali.c and publishes
++  * the service).
++  */
++ {
++  extern void rosemary_gpu_probe(void);
++  rosemary_gpu_probe();
++ }
++ /*
+   * Start keeping the link awake. The 30-second silence that ended the k98 boot
+   * is what this prevents; see the comment on usbmsc_keepalive_ms.
+   */
