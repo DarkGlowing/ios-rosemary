@@ -1,0 +1,81 @@
+--- a/iokit/Kernel/arm/RosemaryMali.cpp
++++ b/iokit/Kernel/arm/RosemaryMali.cpp
+@@ -205,9 +205,39 @@
+ 	uintptr_t kva;                          /* its kernel address, for cleaning the processor's cache around jobs */
+ 	bool mapped;                            /* a program has mapped it: only then can the processor's cache hold a line of it
+ 	                                         * the GPU has not seen (the Mali's own tiler heap, scratch and the like never are) */
++	bool wc;                                /* the program sees it write-combined: nothing is ever in the cache for it */
+ 	uint32_t flushed_seed;                  /* a surface: its seed when its cache lines were last cleaned */
+ };
+ 
++/*
++ * Boot-arg malibowc=1: maps a program's own buffers write-combined, as Linux's panfrost does.
++ *
++ * Measured on k124 with malispin=1: 48,500 jobs at 463 us each, and 734,111 cache cleanings of 54 us
++ * -- 552 GB of lines flushed to make the GPU see what the processor wrote. That is more traffic than
++ * the jobs themselves, and it is there because every buffer a program has ever mapped is cleaned at
++ * every job that names it (0158), whether or not the processor wrote a byte of it since.
++ *
++ * A write-combined mapping has nothing in the cache to clean: the writes go to memory and a barrier
++ * is all the GPU needs. 0157 tried this and was reverted because it flushes b->kva right after
++ * createBO, and flushing a write-combine *kernel* mapping panics this port in phystokv_range. The
++ * kernel keeps its own cached mapping here (that is what b->kva is), the client gets the
++ * write-combined one, and a buffer that is write-combined is simply not put on the flush list.
++ *
++ * IOSurfaces are excluded: their pixels are a physical mapping shared with the window server, and the
++ * seed check below is what keeps those correct.
++ */
++static bool
++mali_bo_wc(void)
++{
++	static int wc = -1;
++
++	if (wc < 0) {
++		int v = 0;
++		wc = PE_parse_boot_argn("malibowc", &v, sizeof(v)) && v != 0;
++	}
++	return wc != 0;
++}
++
+ 
+ static IOLock * gMaliLock;
+ static uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliRefused;
+@@ -418,6 +448,7 @@
+ 		IOLog("RedwoodMali: no handles left\n");
+ 		return NULL;
+ 	}
++	b->wc = false;                          /* createBO sets it; an IOSurface's pixels never are */
+ 	b->address = rosemary_mali_address(size);
+ 	for (uint64_t offset = 0; offset < size && mapped && b->address != 0; offset += 4096) {
+ 		IOByteCount length = 0;
+@@ -466,7 +497,10 @@
+ 	}
+ 	b->memory = memory;
+ 	b->kva = (uintptr_t) memory->getBytesNoCopy();
+-	mali_flush(b->kva, (size_t) size);              /* the zeros are in memory, not in a line */
++	b->wc = mali_bo_wc();
++	if (!b->wc) {
++		mali_flush(b->kva, (size_t) size);      /* the zeros are in memory, not in a line */
++	}
+ 	request->offset = b->address;
+ 	return kIOReturnSuccess;
+ }
+@@ -574,7 +608,7 @@
+ 	if (b != NULL) {
+ 		b->memory->retain();
+ 		*memory = b->memory;
+-		*options = 0;
++		*options = (b->wc && b->surface == NULL) ? kIOMapWriteCombineCache : 0;
+ 		b->mapped = true;               /* from now on the processor may hold lines of it */
+ 		ret = kIOReturnSuccess;
+ 	}
+@@ -719,6 +753,9 @@
+ 							list->count++;
+ 							b->flushed_seed = seed;
+ 						}
++					} else if (b->wc) {
++						/* nothing of it is ever in the cache: the barrier below is enough */
++						rosemary_mali_account_skip(b->size);
+ 					} else if (b->mapped && b->kva != 0) {
+ 						list->items[list->count].va = b->kva;
+ 						list->items[list->count].length = (size_t) b->size;
