@@ -12,6 +12,9 @@
  * property of this file, not of the toolchain invoking it.
  */
 #define _XOPEN_SOURCE 600
+/* _XOPEN_SOURCE alone hides Darwin's own extensions, which the rest of this file uses
+ * (ucontext's mcontext_t fields, dlfcn's RTLD_* flags as Darwin defines them). Keep both. */
+#define _DARWIN_C_SOURCE 1
 
 #include <dlfcn.h>
 #include <fcntl.h>
