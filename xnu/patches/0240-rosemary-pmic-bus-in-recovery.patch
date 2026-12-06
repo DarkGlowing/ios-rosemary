@@ -1,0 +1,123 @@
+--- a/bsd/dev/rosemary_usbmsc.c
++++ b/bsd/dev/rosemary_usbmsc.c
+@@ -333,22 +333,30 @@
+ 	return v;
+ }
+ 
++static void bb_pins_init(void);
++static void bb_fail(uint8_t slave, uint8_t reg, int stage);
++static void bb_bus_clear(void);
++
+ static int bb_rd8(uint8_t slave, uint8_t reg, uint8_t *out)
+ {
+-	int ack;
++	for (int attempt = 0; attempt < 2; attempt++) {
++		int ack;
+ 
+-	bb_start();
+-	ack = bb_write((uint8_t)(slave << 1));
+-	if (!ack) { bb_stop(); return -1; }
+-	ack = bb_write(reg);
+-	if (!ack) { bb_stop(); return -2; }
+-	udelay(150);
+-	bb_start();
+-	ack = bb_write((uint8_t)((slave << 1) | 1));
+-	if (!ack) { bb_stop(); return -3; }
+-	*out = bb_read(1);
+-	bb_stop();
+-	return 0;
++		bb_pins_init();
++		bb_start();
++		ack = bb_write((uint8_t)(slave << 1));
++		if (!ack) { bb_stop(); bb_fail(slave, reg, 1); bb_bus_clear(); continue; }
++		ack = bb_write(reg);
++		if (!ack) { bb_stop(); bb_fail(slave, reg, 2); bb_bus_clear(); continue; }
++		udelay(150);
++		bb_start();
++		ack = bb_write((uint8_t)((slave << 1) | 1));
++		if (!ack) { bb_stop(); bb_fail(slave, reg, 3); bb_bus_clear(); continue; }
++		*out = bb_read(1);
++		bb_stop();
++		return 0;
++	}
++	return -1;
+ }
+ 
+ static void bb_pins_init(void)
+@@ -361,10 +369,52 @@
+ 	udelay(200);
+ }
+ 
++/*
++ * The PMIC bus stops answering after the system has been up for a while, and
++ * recovery is the only user of it that matters: usbmsc_vbus_recover() reads
++ * 0x11 before it does anything, so a NACK there ends the whole recovery
++ * without a single line in the log (k113: four "POWER recovery -> 5" and not
++ * one "POWER before"). k111, which never starts the touch driver, fails the
++ * same way, so this is not the peripherals patch -- it is the bus itself.
++ *
++ * The pins are ours only by convention: iOS's own drivers load the same device
++ * tree and can put GPIO28/29 back into their hardware function at any time, and
++ * a bus left mid-transaction can hold SDA low. Both are repaired here, on every
++ * transaction rather than once at boot: re-assert both pins as GPIO outputs and
++ * clock the bus free, then retry once before reporting a failure.
++ */
++static unsigned int bb_fail_logged;
++
++static void bb_bus_clear(void)
++{
++	g_dirset(BB_SDA, 0);
++	for (int i = 0; i < 9; i++) {
++		bb_scl(1); bb_d();
++		bb_scl(0); bb_d();
++	}
++	g_dirset(BB_SDA, 1);
++	bb_stop();
++}
++
++static void bb_fail(uint8_t slave, uint8_t reg, int stage)
++{
++	if (bb_fail_logged++ < 8) {
++		printf("usbmsc: bb 0x%02x reg 0x%02x nack at stage %d\n",
++		    slave, reg, stage);
++	}
++}
++
+ static int bb_wr8(uint8_t slave,uint8_t reg,uint8_t value) {
+- bb_start();
+- if(!bb_write((uint8_t)(slave<<1))||!bb_write(reg)||!bb_write(value)) {bb_stop();return EIO;}
+- bb_stop();return 0;
++	for (int attempt = 0; attempt < 2; attempt++) {
++		bb_pins_init();
++		bb_start();
++		if(!bb_write((uint8_t)(slave<<1))) {bb_stop();bb_fail(slave,reg,1);bb_bus_clear();continue;}
++		if(!bb_write(reg)) {bb_stop();bb_fail(slave,reg,2);bb_bus_clear();continue;}
++		if(!bb_write(value)) {bb_stop();bb_fail(slave,reg,3);bb_bus_clear();continue;}
++		bb_stop();
++		return 0;
++	}
++	return EIO;
+ }
+ 
+ 
+@@ -1727,6 +1777,20 @@
+   printf("usbmsc: device not answering, power cycling\n");
+   int cyc=usbmsc_vbus_recover();
+   printf("usbmsc: POWER recovery -> %d\n",cyc);
++  if(cyc) {
++   /*
++    * The PMIC half of the cycle is unavailable: the bit-banged bus stopped
++    * answering 0x11 and the function left before touching VBUS (k113: four
++    * "POWER recovery -> 5" and no "POWER before" line at all). Do not give the
++    * port up with it. A port reset needs no PMIC, and it is the same step the
++    * cold-boot path relies on to make a just-powered device re-enumerate;
++    * measured on its own it has also dropped a live port, but that is a
++    * failure this branch is already in.
++    */
++   int pr=usbmsc_port_reset();
++   printf("usbmsc: bare port reset -> %d (portsc=%08x)\n",pr,rd(sc.op,port_reg()));
++   if(pr==0)cyc=0;
++  }
+   usbmsc_diag_dump(cyc?"power cycle failed":"power cycle ok");
+   if(cyc==0) {
+    err=usbmsc_reattach();
