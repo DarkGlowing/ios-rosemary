@@ -3,6 +3,16 @@
  * and then libredwood-gl.dylib, whose constructor replaces EAGLContext's methods. Says what happened in
  * /var/tmp/bbload.log.
  */
+/*
+ * ucontext.h on the iOS 18 SDK is behind _XOPEN_SOURCE: without it the header
+ * is a single #error ("The deprecated ucontext routines require _XOPEN_SOURCE
+ * to be defined") and the build stops on its first include. The signal handler
+ * below needs mcontext_t to read the faulting address, so the switch is set
+ * here, before any header is read, rather than in the build command: it is a
+ * property of this file, not of the toolchain invoking it.
+ */
+#define _XOPEN_SOURCE 600
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdio.h>
