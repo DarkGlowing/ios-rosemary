@@ -154,6 +154,75 @@ static long eagl_missing(void *context, unsigned offset);
 #include "eagl_gen.h"
 #undef EAGL_GEN_DECLARATIONS
 
+/*
+ * gldump=N: write the first N surfaces handed to -texImageIOSurface: to /var/tmp as PPM, so that
+ * what the window server put in them can be looked at from the other side of the cable instead of
+ * inferred from the screen.
+ *
+ * This exists because the screen cannot answer the question: glshow= draws a texture by reading it
+ * back with glReadPixels, and on this port that read-back comes back empty for every texture,
+ * including the display's own surface -- so "nothing to see" proves nothing about the texture. The
+ * surface's memory, on the other hand, is plain memory: read it, write it out, look at it.
+ *
+ * The files are /var/tmp/gldump-<surface id>.ppm (blue, green, red in memory, which is what the
+ * window server's surfaces hold) and one line each in /var/tmp/gldump.txt with the sizes and how
+ * many bytes of each channel are not zero.
+ */
+static int dump_wanted;
+static int dumped;
+
+static void say(const char *format, ...);
+
+static void
+dump_surface(IOSurfaceRef surface, const char *why)
+{
+	char path[80];
+	FILE *f, *log;
+	const uint8_t *base;
+	size_t row, id = IOSurfaceGetID(surface);
+	int w = (int)IOSurfaceGetWidth(surface), h = (int)IOSurfaceGetHeight(surface);
+	size_t set[4] = { 0, 0, 0, 0 };
+
+	if (dump_wanted == 0 || dumped >= dump_wanted || w <= 0 || h <= 0 || w > 2048 || h > 2048) {
+		return;
+	}
+	if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
+		say("redwood-gl: gldump: surface %zu cannot be locked\n", id);
+		return;
+	}
+	base = IOSurfaceGetBaseAddress(surface);
+	row = IOSurfaceGetBytesPerRow(surface);
+	snprintf(path, sizeof(path), "/var/tmp/gldump-%zu.ppm", id);
+	f = base != NULL ? fopen(path, "wb") : NULL;
+	if (f != NULL) {
+		fprintf(f, "P6\n%d %d\n255\n", w, h);
+		for (int y = 0; y < h; y++) {
+			const uint8_t *p = base + (size_t)y * row;
+			for (int x = 0; x < w; x++) {
+				uint8_t pixel[3] = { p[4 * x + 2], p[4 * x + 1], p[4 * x + 0] };
+
+				fwrite(pixel, 1, 3, f);
+				if (y == 0) {
+					for (int c = 0; c < 4; c++) {
+						set[c] += p[4 * x + c] != 0;
+					}
+				}
+			}
+		}
+		fclose(f);
+	}
+	IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+	log = fopen("/var/tmp/gldump.txt", "a");
+	if (log != NULL) {
+		fprintf(log, "%s: surface %zu %dx%d, %zu bytes a row, pixels %#x: first row not zero %zu %zu %zu %zu\n",
+		    why, id, w, h, row, (unsigned)IOSurfaceGetPixelFormat(surface), set[0], set[1], set[2], set[3]);
+		fclose(log);
+	}
+	dumped++;
+	say("redwood-gl: gldump: %s surface %zu %dx%d -> %s (first row not zero %zu %zu %zu %zu)\n",
+	    why, id, w, h, path, set[0], set[1], set[2], set[3]);
+}
+
 static void
 say(const char *format, ...)
 {
@@ -3931,6 +4000,7 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 		    height, plane, invert ? ", inverted" : "");
 	}
 	image->wrapped = IOSurfaceGetPixelFormat(surface) == 0;
+	dump_surface(surface, "shown");
 	began = now_us();
 	if (!surface_shared(e, image)) {
 		surface_changed(e, image);              /* (what it adds up to now) */
@@ -4155,6 +4225,9 @@ install(void)
 			}
 		}
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
+		if ((argument = strstr(arguments, "gldump=")) != NULL) {
+			dump_wanted = (int)strtoul(argument + 7, NULL, 10);
+		}
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;
 		if (strstr(arguments, "glwait=0") != NULL || (strstr(arguments, "glwait=1") == NULL && display_waits())) {
