@@ -1,0 +1,51 @@
+--- a/iokit/Kernel/arm/RosemaryMali.cpp
++++ b/iokit/Kernel/arm/RosemaryMali.cpp
+@@ -241,6 +241,7 @@
+ 
+ static IOLock * gMaliLock;
+ static uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliRefused;
++static unsigned int rm_surface_logged;  /* surfaces whose contents have been reported (see surfaceBuffer) */
+ 
+ /*
+  * The display's side: before it copies a surface to the panel, wait for the Mali's last job that draws into
+@@ -539,6 +540,40 @@
+ 	request->height = s->height;
+ 	request->pixelFormat = s->pixelFormat;
+ 	request->planes = s->planeCount;
++	/*
++	 * Is there anything in it?
++	 *
++	 * The window server's icons, wallpapers and slider fills are IOSurfaces that reach the GPU here, one
++	 * request per surface, and on this port they do not appear on the screen while text and vector
++	 * drawings do. Two very different faults look the same from the outside: the surface never got the
++	 * picture, or it has it and the copy or the draw loses it. Printing what the memory actually holds
++	 * decides between them from the kernel log, which is the only channel this image has (no shell, and
++	 * glReadPixels comes back empty on this GPU either way).
++	 *
++	 * Every eighth byte of the first megabyte is counted rather than every byte: enough to tell an empty
++	 * surface from one with a picture in it, and cheap enough for the boot path. Twelve surfaces, once.
++	 */
++	if (rm_surface_logged < 12) {
++		uintptr_t va = s->kernelAddress();
++
++		if (va != 0) {
++			size_t bytes = size < (1ull << 20) ? (size_t) size : (size_t) (1ull << 20);
++			uint64_t words = 0, notzero = 0;
++
++			for (size_t at = 0; at + 8 <= bytes; at += 64) {
++				uint64_t word = *(volatile uint64_t *) (va + at);
++
++				words++;
++				if (word != 0) {
++					notzero++;
++				}
++			}
++			printf("ROSEMARY GPU: surface %u %ux%u fmt %#x row %u: %llu of %llu sampled words not zero\n",
++			    request->surface, s->width, s->height, s->pixelFormat, s->bytesPerRow,
++			    (unsigned long long) notzero, (unsigned long long) words);
++			rm_surface_logged++;
++		}
++	}
+ 	if (request->handle == kRedwoodDescribe) {
+ 		request->handle = 0;
+ 		s->release();
