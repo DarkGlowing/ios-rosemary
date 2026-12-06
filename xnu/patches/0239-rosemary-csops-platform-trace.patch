@@ -1,0 +1,111 @@
+--- a/bsd/kern/kern_proc.c	2026-12-06 17:08:38.475978120 +0500
++++ b/bsd/kern/kern_proc.c	2026-12-06 17:09:19.444134197 +0500
+@@ -3119,6 +3119,31 @@
+ 	return copyout(start, uaddr, length);
+ }
+ 
++/*
++ * launchd asks csops(CS_OPS_STATUS) about a process it has just spawned and
++ * panics the system with "userspace panic: unexpected exec of non-platform
++ * binary" when the answer lacks CS_PLATFORM_BINARY. The panic screen names
++ * only the target; this names both sides so the kernel log can say whether
++ * the bit really was missing, and for which pair.
++ */
++static unsigned int rosemary_csplat_logged;
++
++static void
++rosemary_csplat_note(proc_t pt, uint32_t retflags)
++{
++	char caller[32];
++	char target[32];
++
++	if (rosemary_csplat_logged >= 32) {
++		return;
++	}
++	proc_selfname(caller, sizeof(caller));
++	proc_name(proc_pid(pt), target, sizeof(target));
++	printf("ROSEMARY CSPLAT: %s(%d) asked about %s(%d) status=%#x\n",
++	    caller, proc_selfpid(), target, proc_pid(pt), retflags);
++	rosemary_csplat_logged++;
++}
++
+ static int
+ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
+ {
+@@ -3222,6 +3247,9 @@
+ 		}
+ 		proc_unlock(pt);
+ 
++		if ((retflags & CS_PLATFORM_BINARY) == 0) {
++			rosemary_csplat_note(pt, retflags);
++		}
+ 		if (uaddr != USER_ADDR_NULL) {
+ 			error = copyout(&retflags, uaddr, sizeof(uint32_t));
+ 		}
+--- a/bsd/kern/kern_xxx.c	2026-12-06 17:08:38.475978120 +0500
++++ b/bsd/kern/kern_xxx.c	2026-12-06 17:09:27.216162059 +0500
+@@ -135,6 +135,14 @@
+ 		} else {
+ 			message[kPanicStringMaxLen - 1] = '\0';
+ 		}
++		/* The console only shows the final string; name the caller too. */
++		{
++			char caller[64];
++
++			proc_name(proc_pid(p), caller, sizeof(caller));
++			printf("ROSEMARY PANICMSG: %s(%d): %s\n",
++			    caller, proc_pid(p), message);
++		}
+ 	}
+ 
+ #if CONFIG_MACF
+--- a/bsd/kern/sweet_amfi.c	2026-12-06 17:08:38.475978120 +0500
++++ b/bsd/kern/sweet_amfi.c	2026-12-06 17:08:55.472044781 +0500
+@@ -256,6 +256,16 @@
+  * platform binary. New signatures (ubc_cs_blob_add passes its writable copy;
+  * revalidation passes the read-only blob itself) get their entitlements here.
+  */
++/*
++ * rosemaryplatall=1: mark every validated signature as a platform binary,
++ * root filesystem or not. launchd panics this system ("userspace panic:
++ * unexpected exec of non-platform binary") when it asks csops about a
++ * freshly exec'd daemon that is not one, so the switch can turn that bit on
++ * for the whole tree without a code change.
++ */
++static int sweet_amfi_platform_all;
++static unsigned int sweet_amfi_offroot_logged;
++
+ static int
+ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+     __unused cpu_type_t cpu_type, struct cs_blob *cs_blob,
+@@ -264,8 +274,16 @@
+     __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
+ {
+ 	mount_t mp = vnode_mount(vp);
++	uint64_t mflags = mp != NULL ? vfs_flags(mp) : 0;
++
+ 	*cs_flags |= CS_SIGNED;
+-	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
++	if (mp == NULL || (mflags & MNT_ROOTFS) == 0) {
++		if (sweet_amfi_offroot_logged++ < 8) {
++			printf("SWEET AMFI: signature off the root mount flags=%#llx platall=%d\n",
++			    (unsigned long long)mflags, sweet_amfi_platform_all);
++		}
++	}
++	if ((mflags & MNT_ROOTFS) != 0 || sweet_amfi_platform_all) {
+ 		*cs_flags |= CS_PLATFORM_BINARY;
+ 	}
+ 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+@@ -452,6 +470,12 @@
+ 	if (PE_parse_boot_argn("amfidyld", &v, sizeof(v)) && v == 0) {
+ 		sweet_amfi_dyld_open = 0;
+ 	}
++	int platall = 0;
++	if (PE_parse_boot_argn("rosemaryplatall", &platall, sizeof(platall))) {
++		sweet_amfi_platform_all = platall;
++	}
++	printf("SWEET AMFI: platform binaries %s\n",
++	    sweet_amfi_platform_all ? "forced for every signature" : "taken from the root mount");
+ 	error = mac_policy_register(&sweet_dyld_mac_conf, &sweet_dyld_mac_handle, NULL);
+ 	printf("SWEET AMFI: dyld policy %s (%d)\n", error ? "NOT registered" : "registered", error);
+ }
