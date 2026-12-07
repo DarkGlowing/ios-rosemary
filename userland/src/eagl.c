@@ -453,6 +453,22 @@ static int sync_frames = 1;             /* boot-arg glsync=0 (a test): a frame's
  */
 static int fetch_offered = 1;
 
+/*
+ * Boot-arg glmsaa=0 keeps GL_EXT_multisampled_render_to_texture (and ...texture2) from
+ * CoreAnimation, the same way glfetch=0 keeps EXT_shader_framebuffer_fetch.
+ *
+ * This exists because of a difference that showed up between the two ways this library can draw:
+ * with the GPU off Mesa answers with softpipe, and the home screen's icons are there; with the GPU
+ * on it answers "Mali-G76 (Panfrost)", whose extension list carries things softpipe has not (MSAA
+ * render-to-texture, EGL image storage, compressed texture storage), and the icons are gone -- while
+ * text, vector drawings and the Control Centre's glyphs are fine. CoreAnimation reads that list and
+ * picks the path it likes, so the list is the cheapest lever on which path it takes. The one that
+ * matters for icons is the multisample one: a layer rendered through it draws into a multisample
+ * buffer that is resolved into the texture, and if the resolve is what breaks here, the icon comes
+ * out empty exactly as it does.
+ */
+static int msaa_offered = 1;
+
 #define GL_SCISSOR_TEST                 0x0c11
 #define GL_SCISSOR_BOX                  0x0c10
 #define GL_COLOR_CLEAR_VALUE            0x0c22
@@ -3344,14 +3360,16 @@ my_glGetString(void *context, GLenum name)
 	EAGL_ENTER(e, 0x3b0);
 	/* 0x8a1e is no name of OpenGL ES's; iOS's library answers it (the constructor of CA::OGL::GLESContext asks) */
 	string = name == 0x8a1e ? (const GLubyte *)"" : glGetString(name);
-	if (name == GL_EXTENSIONS && string != NULL && !fetch_offered) {
-		static char without[8192];      /* (the list less that extension: see fetch_offered) */
+	if (name == GL_EXTENSIONS && string != NULL && (!fetch_offered || !msaa_offered)) {
+		static char without[8192];      /* (the list less the extensions being kept back) */
 		size_t used = 0;
 
 		for (const char *word = (const char *)string; *word != 0;) {
 			size_t length = strcspn(word, " ");
+			bool hide = (!fetch_offered && strncmp(word, "GL_EXT_shader_framebuffer_fetch", 31) == 0) ||
+			    (!msaa_offered && strncmp(word, "GL_EXT_multisampled_render_to_texture", 37) == 0);
 
-			if (strncmp(word, "GL_EXT_shader_framebuffer_fetch", 31) != 0 && used + length + 2 < sizeof(without)) {
+			if (!hide && used + length + 2 < sizeof(without)) {
 				memcpy(without + used, word, length);
 				used += length;
 				without[used++] = ' ';
@@ -4198,6 +4216,7 @@ install(void)
 			trace_corners = (GLsizei)strtol(argument + 16, NULL, 10);
 		}
 		fetch_offered = strstr(arguments, "glfetch=0") == NULL;
+		msaa_offered = strstr(arguments, "glmsaa=0") == NULL;
 		group_vibrant_on = strstr(arguments, "glgroup=0") == NULL;
 		if ((argument = strstr(arguments, "gltrace_place=")) != NULL) {
 			char *end = (char *)argument + 14;
