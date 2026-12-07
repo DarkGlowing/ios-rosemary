@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/arm/RosemaryMali.cpp
++++ b/iokit/Kernel/arm/RosemaryMali.cpp
+@@ -550,10 +550,12 @@
+ 	 * decides between them from the kernel log, which is the only channel this image has (no shell, and
+ 	 * glReadPixels comes back empty on this GPU either way).
+ 	 *
+-	 * Every eighth byte of the first megabyte is counted rather than every byte: enough to tell an empty
+-	 * surface from one with a picture in it, and cheap enough for the boot path. Twelve surfaces, once.
++	 * Only the small ones: the display's own surface is requested over and over and used up the whole
++	 * budget before a single icon came along (k140: twelve lines, all 1125x2436). Sixteen surfaces of
++	 * 512 pixels a side or less, sampled every eighth byte of the first megabyte -- enough to tell an
++	 * empty surface from one with a picture in it, and cheap enough for the boot path.
+ 	 */
+-	if (rm_surface_logged < 12) {
++	if (rm_surface_logged < 16 && s->width <= 512 && s->height <= 512) {
+ 		uintptr_t va = s->kernelAddress();
+ 
+ 		if (va != 0) {
