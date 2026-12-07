@@ -469,6 +469,16 @@ static int fetch_offered = 1;
  */
 static int msaa_offered = 1;
 
+/*
+ * Boot-arg glrenderer=NAME answers GL_RENDERER with NAME instead of what the driver says.
+ *
+ * The window server looks at that string: with the GPU off Mesa says "softpipe" and the home
+ * screen's icons are drawn, with it on it says "Mali-G76 (Panfrost)" and they are not, while text
+ * and vector drawings work either way. Whether the difference is the name itself or the extensions
+ * behind it, answering with the name that worked is one line that tells the two apart.
+ */
+static char gl_renderer_override[64];
+
 #define GL_SCISSOR_TEST                 0x0c11
 #define GL_SCISSOR_BOX                  0x0c10
 #define GL_COLOR_CLEAR_VALUE            0x0c22
@@ -3360,6 +3370,9 @@ my_glGetString(void *context, GLenum name)
 	EAGL_ENTER(e, 0x3b0);
 	/* 0x8a1e is no name of OpenGL ES's; iOS's library answers it (the constructor of CA::OGL::GLESContext asks) */
 	string = name == 0x8a1e ? (const GLubyte *)"" : glGetString(name);
+	if (name == GL_RENDERER && gl_renderer_override[0] != 0 && string != NULL) {
+		string = (const GLubyte *)gl_renderer_override;
+	}
 	if (name == GL_EXTENSIONS && string != NULL && (!fetch_offered || !msaa_offered)) {
 		static char without[8192];      /* (the list less the extensions being kept back) */
 		size_t used = 0;
@@ -4217,6 +4230,15 @@ install(void)
 		}
 		fetch_offered = strstr(arguments, "glfetch=0") == NULL;
 		msaa_offered = strstr(arguments, "glmsaa=0") == NULL;
+		if ((argument = strstr(arguments, "glrenderer=")) != NULL) {
+			size_t length = strcspn(argument + 11, " ");
+
+			if (length > 0 && length < sizeof(gl_renderer_override)) {
+				memcpy(gl_renderer_override, argument + 11, length);
+				gl_renderer_override[length] = 0;
+				say("redwood-gl: answering GL_RENDERER as %s\n", gl_renderer_override);
+			}
+		}
 		group_vibrant_on = strstr(arguments, "glgroup=0") == NULL;
 		if ((argument = strstr(arguments, "gltrace_place=")) != NULL) {
 			char *end = (char *)argument + 14;
