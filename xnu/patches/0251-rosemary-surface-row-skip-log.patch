@@ -1,16 +1,18 @@
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -36,7 +36,9 @@
+@@ -35,8 +35,11 @@
+ #include <IOKit/IOLocks.h>
  #include <IOKit/system.h>
  #include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSCollectionIterator.h>
  #include <libkern/c++/OSDictionary.h>
-+#include <libkern/c++/OSIterator.h>
  #include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSymbol.h>
 +#include <libkern/c++/OSString.h>
  #include <libkern/c++/OSUnserialize.h>
  #include <sys/proc.h>
  #include <pexpert/pexpert.h>
-@@ -337,6 +339,43 @@
+@@ -337,6 +340,44 @@
  			    s->width, s->height, s->pixelFormat, s->bytesPerRow);
  		}
  	}
@@ -24,13 +26,14 @@
 +		if (unaligned < 16) {
 +			char keys[240];
 +			size_t used = 0;
-+			OSIterator *it = props->withIterator();
++			OSCollectionIterator *it = OSCollectionIterator::withCollection(props);
 +
 +			unaligned++;
 +			keys[0] = 0;
 +			if (it != NULL) {
-+				while (OSObject *o = it->getNextObject()) {
-+					OSString *key = OSDynamicCast(OSString, o);
++				OSObject *o;
++				while ((o = it->getNextObject()) != NULL) {
++					OSSymbol *key = OSDynamicCast(OSSymbol, o);
 +					const char *text;
 +					size_t length;
 +
