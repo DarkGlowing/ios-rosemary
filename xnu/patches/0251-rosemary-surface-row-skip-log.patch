@@ -1,0 +1,56 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -36,7 +36,9 @@
+ #include <IOKit/system.h>
+ #include <libkern/c++/OSArray.h>
+ #include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSIterator.h>
+ #include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
+ #include <pexpert/pexpert.h>
+@@ -337,6 +339,43 @@
+ 			    s->width, s->height, s->pixelFormat, s->bytesPerRow);
+ 		}
+ 	}
++	/*
++	 * A row that is still not a multiple of 64 after all that: the icon surfaces are exactly this (180x180
++	 * with rows of 720, created by the window server with eight properties), so say which of them stopped the
++	 * rounding -- the plane list or an address of the creator's own -- instead of leaving it to be guessed.
++	 */
++	if ((s->bytesPerRow & (SWEET_SURFACE_ROW_ALIGN - 1)) != 0 && s->planeCount == 0) {
++		static uint32_t unaligned;
++		if (unaligned < 16) {
++			char keys[240];
++			size_t used = 0;
++			OSIterator *it = props->withIterator();
++
++			unaligned++;
++			keys[0] = 0;
++			if (it != NULL) {
++				while (OSObject *o = it->getNextObject()) {
++					OSString *key = OSDynamicCast(OSString, o);
++					const char *text;
++					size_t length;
++
++					if (key == NULL) {
++						continue;
++					}
++					text = key->getCStringNoCopy();
++					length = strlen(text);
++					if (used + length + 2 < sizeof(keys)) {
++						memcpy(keys + used, text, length);
++						used += length;
++						keys[used++] = ' ';
++					}
++				}
++				it->release();
++			}
++			IOLog("SWEET SURF: row %u of %ux%u fmt 0x%x stays unrounded, props: %s\n", s->bytesPerRow,
++			    s->width, s->height, s->pixelFormat, keys);
++		}
++	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 
+ 	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
