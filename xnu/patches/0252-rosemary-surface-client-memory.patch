@@ -1,0 +1,143 @@
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -40,6 +40,10 @@
+ 
+ 	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
+ 	IOOptionBits              mapCache;     /* cache mode for user mappings */
++	/* IOSurfaceAddress: the pixels are memory the creator already has (sweet_surface_use_task_memory):
++	 * the picture is drawn into the address it passed, and only those pages are the surface. */
++	bool                     wrapped;
++	uint32_t                 wrapDelta;     /* the creator's address minus the page it was mapped from */
+ 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -42,6 +42,7 @@
+ #include <libkern/c++/OSString.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
++#include <mach/vm_param.h>          /* trunc_page_64 / round_page_64 */
+ #include <pexpert/pexpert.h>
+ #if defined(ROSEMARY)
+ extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+@@ -95,6 +96,9 @@
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
++	if (wrapped && memory != NULL) {
++		memory->complete();          /* the creator's pages are unwired with the surface */
++	}
+ 	OSSafeReleaseNULL(memory);
+ 	OSSafeReleaseNULL(state);
+ 	OSObject::free();
+@@ -109,7 +113,8 @@
+ 	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+-		kernelMap = memory->map(kIOMapWriteCombineCache);
++		/* a wrapped surface's pages belong to a task that writes them through its own cache */
++		kernelMap = memory->map(wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache);
+ 	}
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+@@ -646,7 +651,7 @@
+ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ {
+ 	bzero(out, SWEET_SURFACE_RESULT_SIZE);
+-	put64(out, 0x00, ref->data->getAddress());
++	put64(out, 0x00, ref->data->getAddress() + s->wrapDelta);
+ 	put64(out, 0x08, ref->state->getAddress());
+ 	put64(out, 0x10, ref->state->getAddress() + SWEET_SURFACE_TIMESTAMPS);
+ 	put32(out, 0x18, s->id);
+@@ -725,6 +730,45 @@
+ 	return ret;
+ }
+ 
++/*
++ * Make s's pixels the memory a task has already at address (size bytes): the range is prepared
++ * (wired) for as long as the surface lives, and every task that looks the surface up maps those
++ * same pages.
++ *
++ * IOSurfaceAddress: a surface around memory the creator has already. CoreAnimation's GL renderer
++ * makes its pictures (applications' icons, layers' contents) into surfaces so; given fresh memory
++ * instead, every icon was a transparent square -- the picture was drawn into the address the
++ * creator passed, and this surface, backed by zeroes nobody writes, was what reached the screen.
++ * (topaz 0131-0137 through ios-unsweet's 0117.)
++ */
++static IOReturn
++sweet_surface_use_task_memory(SweetSurface *s, task_t task, uint64_t address, uint64_t size)
++{
++	if (address == 0 || size == 0 || size > SWEET_SURFACE_MAX_ALLOC) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t first = trunc_page_64(address);
++	uint64_t length = round_page_64(address + size) - first;
++	IOMemoryDescriptor *md = NULL;
++	IOReturn held = kIOReturnNoMemory;
++	/* writable if it can be; a picture that is only shown may be read-only memory */
++	for (int attempt = 0; attempt < 2 && held != kIOReturnSuccess; attempt++) {
++		OSSafeReleaseNULL(md);
++		md = IOMemoryDescriptor::withAddressRange(first, length,
++		    attempt == 0 ? kIODirectionInOut : kIODirectionOut, task);
++		held = md != NULL ? md->prepare() : kIOReturnNoMemory;
++	}
++	if (held != kIOReturnSuccess) {
++		OSSafeReleaseNULL(md);
++		return kIOReturnVMError;
++	}
++	s->memory = md;
++	s->wrapped = true;
++	s->wrapDelta = (uint32_t)(address - first);
++	s->mapCache = kIOMapDefaultCache;
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ {
+@@ -763,7 +807,43 @@
+ 	}
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = sweet_surface_layout(s, props);
+-	if (ret == kIOReturnSuccess) {
++	/*
++	 * IOSurfaceAddress: the pixels are the creator's own memory, so the picture drawn into the
++	 * address it passed IS the surface (sweet_surface_use_task_memory). Fresh zeroes here instead
++	 * meant every icon and every layer's contents reached the screen as an empty square.
++	 */
++	OSNumber *client_address = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
++	if (ret == kIOReturnSuccess && client_address != NULL) {
++		uint64_t used = (uint64_t)s->offset +
++		    (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
++
++		for (uint32_t i = 0; i < s->planeCount; i++) {
++			if ((uint64_t)s->planes[i].offset + s->planes[i].size > used) {
++				used = (uint64_t)s->planes[i].offset + s->planes[i].size;
++			}
++		}
++		/* the memory is as big as its owner says (IOSurfaceAllocSize), not as we would round it */
++		uint64_t owned = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++		if (owned != 0) {
++			used = owned;
++		}
++		ret = sweet_surface_use_task_memory(s, fTask, client_address->unsigned64BitValue(), used);
++		/*
++		 * Published here: the branch below only runs for surfaces that still need memory, and an
++		 * unpublished surface has id 0 -- the framework then takes every one of them for the same
++		 * surface, and releasing any of them unmapped the views of all the others.
++		 */
++		if (ret == kIOReturnSuccess && !sweet_surface_publish(s)) {
++			ret = kIOReturnNoResources;
++		}
++		static uint32_t told;
++		if (told++ < 6) {
++			IOLog("SWEET SURF: create around client memory %#llx (%llu bytes) %ux%u fmt 0x%x -> 0x%x\n",
++			    (unsigned long long)client_address->unsigned64BitValue(), (unsigned long long)used,
++			    s->width, s->height, s->pixelFormat, ret);
++		}
++	}
++	if (ret == kIOReturnSuccess && s->memory == NULL) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
