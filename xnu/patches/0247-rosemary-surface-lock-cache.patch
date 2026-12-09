@@ -1,14 +1,6 @@
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -932,7 +932,6 @@
- }
- 
- IOReturn
--IOReturn
- IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
-     void *, void *, void *)
- {
-@@ -940,11 +939,32 @@
+@@ -939,6 +939,27 @@
  	if (s == NULL) {
  		return kIOReturnNotFound;
  	}
@@ -36,13 +28,7 @@
  	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
  	s->release();
  	return ret;
- }
--IOReturn
-+
- IOReturn
- IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
-     void *, void *, void *)
-@@ -953,11 +973,20 @@
+@@ -952,8 +973,16 @@
  	if (s == NULL) {
  		return kIOReturnNotFound;
  	}
@@ -61,7 +47,3 @@
  	s->release();
  	return ret;
  }
-+
- IOReturn
- IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
- {
