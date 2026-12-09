@@ -225,6 +225,14 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False, cpus
     ])
 
     product_props = d22ap_product()
+    if product_props is not None:
+        # The panel is sRGB. With "P3" iOS picks deep-color surfaces (MaterialKit's
+        # b3a8, CA's w30r) that this renderer cannot draw into: backgrounds and
+        # widgets stay white and the wallpaper comes out black (joranv1/ios-sailfish,
+        # MakrSas/ios-topaz -- both hit it on their panels, and the D22AP template
+        # carries P3 because the iPhone X's panel really is).
+        product_props = [(k, cstr('sRGB') if k in ('artwork-display-gamut', 'display-gamut') else v)
+                         for k, v in product_props]
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     # Identity of the iPhone X whose userland runs here: compatible[0] is
