@@ -1,0 +1,351 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -480,6 +480,10 @@
+ 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+ 	registerService();
+ 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
++	/* ROSEMARY: software scaler (IOSurfaceAcceleratorTransferSurface, at the end of this
++	 * file): SpringBoard makes the wallpaper copies the home screen shows with it. */
++	extern void sweet_scaler_publish(IOService *provider);
++	sweet_scaler_publish(this);
+ 	return true;
+ }
+ 
+@@ -1165,4 +1169,337 @@
+ 	*targetP = this;
+ 	return &sweet_surface_traps[index];
+ }
++/*
++ * ROSEMARY: software AppleM2ScalerCSCDriver, ported from Wojtacho/ios-unsweet
++ * (a510f/xnu/patches/0121-a510f-software-scaler.patch).
++ *
++ * SpringBoard makes the wallpaper copies the home screen shows (420f/LA08
++ * full-size layers, half-size ones, the 104x184 material chain) with
++ * IOSurfaceAcceleratorTransferSurface. Nothing else writes those surfaces: without
++ * this service the home screen shows whatever memory they were given -- a black
++ * wallpaper, empty widget pages -- and SpringBoard logs "IOServiceMatchingfailed
++ * for: AppleM2ScalerCSCDriver".
++ *
++ * IOSurfaceAccelerator.framework (iOS 16.7.16, from the phone's dyld cache):
++ * IOSurfaceAcceleratorCreate = IOServiceOpen(IOServiceMatching(
++ * "AppleM2ScalerCSCDriver"), type 0); TransferSurface = selector 1,
++ * IOConnectCallStructMethod with a 0x170-byte request, no output:
++ *   +0x00 u32 source surface id, +0x04 u32 destination surface id,
++ *   +0x20 u64 option bits, then rectangles and the rest.
++ * This maps the whole source onto the whole destination: nearest-neighbour
++ * scaling and colour conversion between BGRA, L008, LA08 and 420f/420v
++ * (BT.601), on the caller's thread, then bumps the destination's seed.
++ */
++#define SWEET_FMT_BGRA  0x42475241u     /* 'BGRA' */
++#define SWEET_FMT_L008  0x4c303038u     /* 'L008' */
++#define SWEET_FMT_LA08  0x4c413038u     /* 'LA08' luminance + alpha (our widget masks) */
++#define SWEET_FMT_420F  0x34323066u     /* '420f' full range */
++#define SWEET_FMT_420V  0x34323076u     /* '420v' video range */
++
++#define SWEET_SCALER_RGBA_SIZE 4u       /* channel count sweet_scaler_get/put move */
++
++/*
++ * Clean and invalidate to the point of coherency: the creator wrote the source through its own
++ * cache, and this write must be in memory before the destination's seed goes up.
++ * (FlushPoC_DcacheRegion is declared for ROSEMARY only; other configs get none.)
++ */
++static void
++sweet_scaler_flush(uintptr_t a, size_t len)
++{
++#if defined(ROSEMARY)
++	FlushPoC_DcacheRegion((vm_offset_t)a, len);
++#else
++	(void)a;
++	(void)len;
++#endif
++}
++
++static inline uint8_t
++sweet_scaler_clamp8(int v)
++{
++	return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
++}
++
++/* Byte range [first, end) of the pixels the conversion touches. */
++static bool
++sweet_scaler_span(SweetSurface *s, uint64_t *first, uint64_t *end)
++{
++	if (s->pixelFormat == SWEET_FMT_420F || s->pixelFormat == SWEET_FMT_420V) {
++		if (s->planeCount < 2) {
++			return false;
++		}
++		uint64_t f0 = s->planes[0].offset, f1 = s->planes[1].offset;
++		uint64_t e0 = f0 + (uint64_t)s->planes[0].bytesPerRow * s->planes[0].height;
++		uint64_t e1 = f1 + (uint64_t)s->planes[1].bytesPerRow * s->planes[1].height;
++		*first = f0 < f1 ? f0 : f1;
++		*end = e0 > e1 ? e0 : e1;
++	} else if (s->pixelFormat == SWEET_FMT_BGRA || s->pixelFormat == SWEET_FMT_L008 ||
++	    s->pixelFormat == SWEET_FMT_LA08) {
++		*first = s->offset;
++		*end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * s->height;
++	} else {
++		return false;
++	}
++	return s->memory != NULL && *end <= s->memory->getLength() && *end > *first;
++}
++
++/* RGBA of pixel (x, y); alpha is 255 where the format has none. */
++static inline void
++sweet_scaler_get(SweetSurface *s, const uint8_t *base, uint32_t x, uint32_t y, int rgba[SWEET_SCALER_RGBA_SIZE])
++{
++	switch (s->pixelFormat) {
++	case SWEET_FMT_BGRA: {
++		const uint8_t *p = base + s->offset + (uint64_t)y * s->bytesPerRow + (uint64_t)x * 4;
++		rgba[0] = p[2]; rgba[1] = p[1]; rgba[2] = p[0]; rgba[3] = p[3];
++		break;
++	}
++	case SWEET_FMT_L008:
++		rgba[0] = rgba[1] = rgba[2] = base[s->offset + (uint64_t)y * s->bytesPerRow + x];
++		rgba[3] = 255;
++		break;
++	case SWEET_FMT_LA08: {
++		const uint8_t *p = base + s->offset + (uint64_t)y * s->bytesPerRow + (uint64_t)x * 2;
++		rgba[0] = rgba[1] = rgba[2] = p[0];
++		rgba[3] = p[1];
++		break;
++	}
++	default: {      /* 420f / 420v */
++		int yy = base[s->planes[0].offset + (uint64_t)y * s->planes[0].bytesPerRow + x];
++		const uint8_t *c = base + s->planes[1].offset + (uint64_t)(y / 2) * s->planes[1].bytesPerRow +
++		    (uint64_t)(x & ~1u);
++		int cb = c[0] - 128, cr = c[1] - 128;
++		if (s->pixelFormat == SWEET_FMT_420V) {
++			yy = ((yy - 16) * 298) >> 8;
++			cb = (cb * 291) >> 8;           /* 255/224 */
++			cr = (cr * 291) >> 8;
++		}
++		rgba[0] = yy + ((359 * cr) >> 8);
++		rgba[1] = yy - ((88 * cb + 183 * cr) >> 8);
++		rgba[2] = yy + ((454 * cb) >> 8);
++		rgba[3] = 255;
++		break;
++	}
++	}
++}
++
++static inline void
++sweet_scaler_put(SweetSurface *d, uint8_t *base, uint32_t x, uint32_t y, const int rgba[SWEET_SCALER_RGBA_SIZE])
++{
++	int r = sweet_scaler_clamp8(rgba[0]), g = sweet_scaler_clamp8(rgba[1]);
++	int b = sweet_scaler_clamp8(rgba[2]), a = sweet_scaler_clamp8(rgba[3]);
++	switch (d->pixelFormat) {
++	case SWEET_FMT_BGRA: {
++		uint8_t *p = base + d->offset + (uint64_t)y * d->bytesPerRow + (uint64_t)x * 4;
++		p[0] = (uint8_t)b; p[1] = (uint8_t)g; p[2] = (uint8_t)r; p[3] = (uint8_t)a;
++		break;
++	}
++	case SWEET_FMT_L008:
++		base[d->offset + (uint64_t)y * d->bytesPerRow + x] = (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
++		break;
++	case SWEET_FMT_LA08: {
++		uint8_t *p = base + d->offset + (uint64_t)y * d->bytesPerRow + (uint64_t)x * 2;
++		p[0] = (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
++		p[1] = (uint8_t)a;
++		break;
++	}
++	default: {      /* 420f / 420v */
++		int yy = (77 * r + 150 * g + 29 * b) >> 8;
++		if (d->pixelFormat == SWEET_FMT_420V) {
++			yy = 16 + ((yy * 219) >> 8);
++		}
++		base[d->planes[0].offset + (uint64_t)y * d->planes[0].bytesPerRow + x] = (uint8_t)yy;
++		if (((x | y) & 1) == 0) {
++			int cb = ((-43 * r - 85 * g + 128 * b) >> 8), cr = ((128 * r - 107 * g - 21 * b) >> 8);
++			if (d->pixelFormat == SWEET_FMT_420V) {
++				cb = (cb * 224) >> 8;
++				cr = (cr * 224) >> 8;
++			}
++			uint8_t *c = base + d->planes[1].offset + (uint64_t)(y / 2) * d->planes[1].bytesPerRow +
++			    (uint64_t)(x & ~1u);
++			c[0] = sweet_scaler_clamp8(cb + 128);
++			c[1] = sweet_scaler_clamp8(cr + 128);
++		}
++		break;
++	}
++	}
++}
++
++/* The structure input of a call, wherever it came (inline or a descriptor), copied. Free with IOFreeData. */
++static uint8_t *
++sweet_scaler_in(IOExternalMethodArguments *args, uint32_t *len)
++{
++	uint8_t *copy;
++
++	if (args->structureInputDescriptor != NULL) {
++		*len = (uint32_t)args->structureInputDescriptor->getLength();
++	} else {
++		*len = args->structureInputSize;
++	}
++	if (*len == 0 || *len > 4096) {
++		return NULL;
++	}
++	copy = (uint8_t *)IOMallocData(*len);
++	if (copy == NULL) {
++		return NULL;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		args->structureInputDescriptor->readBytes(0, copy, *len);
++	} else if (args->structureInput != NULL) {
++		memcpy(copy, args->structureInput, *len);
++	} else {
++		IOFreeData(copy, *len);
++		return NULL;
++	}
++	return copy;
++}
++
++static uint32_t sweet_scaler_logged;
++
++static IOReturn
++sweet_scaler_transfer(const uint8_t *req, uint32_t len)
++{
++	if (len < 0x28) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t sid, did;
++	uint64_t flags;
++	memcpy(&sid, req, 4);
++	memcpy(&did, req + 4, 4);
++	memcpy(&flags, req + 0x20, 8);
++	SweetSurface *s = sweet_surface_copy(sid), *d = sweet_surface_copy(did);
++	IOReturn ret = kIOReturnSuccess;
++	uint64_t sf = 0, se = 0, df = 0, de = 0;
++	bool ok = s != NULL && d != NULL && sweet_scaler_span(s, &sf, &se) && sweet_scaler_span(d, &df, &de);
++	uintptr_t sb = ok ? s->kernelAddress() : 0, db = ok ? d->kernelAddress() : 0;
++	if (ok && sb != 0 && db != 0 && d->width != 0 && d->height != 0 && s->width != 0 && s->height != 0) {
++		const uint8_t *src = (const uint8_t *)sb + (s->wrapped ? s->wrapDelta : 0);
++		uint8_t *dst = (uint8_t *)db + (d->wrapped ? d->wrapDelta : 0);
++		sweet_scaler_flush((uintptr_t)src + sf, (size_t)(se - sf));
++		uint64_t stepx = ((uint64_t)s->width << 16) / d->width;
++		uint64_t stepy = ((uint64_t)s->height << 16) / d->height;
++		uint32_t w = d->width, h = d->height;
++		if (d->pixelFormat == SWEET_FMT_420F || d->pixelFormat == SWEET_FMT_420V) {
++			w &= ~1u;                       /* chroma is shared by 2x2 blocks */
++			h &= ~1u;
++		}
++		for (uint32_t y = 0; y < h; y++) {
++			uint32_t syy = (uint32_t)(((uint64_t)y * stepy) >> 16);
++			uint64_t fx = 0;
++			if (syy >= s->height) {
++				syy = s->height - 1;
++			}
++			for (uint32_t x = 0; x < w; x++, fx += stepx) {
++				int rgba[SWEET_SCALER_RGBA_SIZE];
++				uint32_t sxx = (uint32_t)(fx >> 16);
++				if (sxx >= s->width) {
++					sxx = s->width - 1;
++				}
++				sweet_scaler_get(s, src, sxx, syy, rgba);
++				sweet_scaler_put(d, dst, x, y, rgba);
++			}
++		}
++		sweet_scaler_flush((uintptr_t)dst + df, (size_t)(de - df));
++		OSIncrementAtomic((volatile SInt32 *)sweet_surface_seed(d));
++	} else {
++		ret = kIOReturnUnsupported;
++	}
++	if (sweet_scaler_logged++ < 32) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET SCALER: %s %u %ux%u 0x%x -> %u %ux%u 0x%x flags 0x%llx: 0x%x\n", name,
++		    sid, s ? s->width : 0, s ? s->height : 0, s ? s->pixelFormat : 0,
++		    did, d ? d->width : 0, d ? d->height : 0, d ? d->pixelFormat : 0, flags, ret);
++	}
++	OSSafeReleaseNULL(s);
++	OSSafeReleaseNULL(d);
++	return ret;
++}
++
++class AppleM2ScalerCSCUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleM2ScalerCSCUserClient);
++
++public:
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleM2ScalerCSCUserClient, IOUserClient);
++
++IOReturn
++AppleM2ScalerCSCUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleM2ScalerCSCUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *, OSObject *, void *)
++{
++	if (selector == 1) {
++		uint32_t len = 0;
++		uint8_t *req = sweet_scaler_in(args, &len);
++		if (req == NULL) {
++			return kIOReturnBadArgument;
++		}
++		IOReturn ret = sweet_scaler_transfer(req, len);
++		IOFreeData(req, len);
++		return ret;
++	}
++	static uint32_t told;
++	if (told++ < 16) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET SCALER: %s selector %u (in %u/%u out %u/%u)\n", name, selector,
++		    args->scalarInputCount, args->structureInputSize, args->scalarOutputCount, args->structureOutputSize);
++	}
++	if (args->scalarOutput != NULL) {
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = 0;
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++class AppleM2ScalerCSCDriver : public IOService {
++	OSDeclareDefaultStructors(AppleM2ScalerCSCDriver);
++
++public:
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleM2ScalerCSCDriver, IOService);
++
++IOReturn
++AppleM2ScalerCSCDriver::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
++{
++	AppleM2ScalerCSCUserClient *uc = OSTypeAlloc(AppleM2ScalerCSCUserClient);
++	if (uc == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!uc->initWithTask(owningTask, securityID, type) || !uc->attach(this)) {
++		uc->release();
++		return kIOReturnError;
++	}
++	if (!uc->start(this)) {
++		uc->detach(this);
++		uc->release();
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++void
++sweet_scaler_publish(IOService *provider)
++{
++	AppleM2ScalerCSCDriver *sc = OSTypeAlloc(AppleM2ScalerCSCDriver);
++	if (sc != NULL && sc->init() && sc->attach(provider)) {
++		sc->registerService();
++		IOLog("SWEET SCALER: software AppleM2ScalerCSCDriver published\n");
++	}
++	OSSafeReleaseNULL(sc);
++}
++
+ #endif /* SWEET */
